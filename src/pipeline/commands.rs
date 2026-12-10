@@ -142,6 +142,9 @@ pub(super) enum Command {
         before: i64,
         reply: SyncSender<StoreResult<usize>>,
     },
+    Optimize {
+        reply: SyncSender<StoreResult<()>>,
+    },
     Shutdown(SyncSender<StoreResult<()>>),
 }
 
@@ -326,6 +329,10 @@ pub(super) fn handle(command: Command, store: &mut SqliteStore) -> bool {
         }
         Command::Purge { before, reply } => {
             let _ = reply.send(store.purge_before(before));
+            true
+        }
+        Command::Optimize { reply } => {
+            let _ = reply.send(store.optimize());
             true
         }
         Command::Shutdown(reply) => {

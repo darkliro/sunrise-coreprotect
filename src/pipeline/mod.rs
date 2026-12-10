@@ -609,6 +609,13 @@ impl LogPipeline {
         Ok(received)
     }
 
+    /// Compact the database after a purge: checkpoint the WAL, then `VACUUM`.
+    pub fn optimize(&self) -> Result<Receiver<StoreResult<()>>, PipelineError> {
+        let (reply, received) = mpsc::sync_channel(1);
+        self.send(Command::Optimize { reply })?;
+        Ok(received)
+    }
+
     pub fn stats(&self) -> PipelineSnapshot {
         self.stats.snapshot()
     }

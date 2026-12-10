@@ -18,7 +18,7 @@ use sunrise_plugin_sdk::spatial::Location;
 use crate::config::Node;
 use crate::inspect::{DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, action_label, humanize_age};
 use crate::permissions::{Family, Levels, apply_grants};
-use crate::query::{Filter, Flags, Order, parse_query};
+use crate::query::{Filter, Flags, Order, RadiusFilter, parse_query};
 use crate::rollback::Direction;
 use crate::sdk_plugin::{
     CoreProtectPlugin, CoreProtectService, PendingRollback, actor_world, command_handler,
@@ -191,8 +191,16 @@ fn permitted(
         return true;
     }
     let config = service.config();
-    let levels = Levels::resolve(&config.permissions, staff_level(actor, server));
-    levels.allows(node)
+    let staff = staff_level(actor, server);
+    let levels = Levels::resolve(&config.permissions, staff);
+    match staff {
+        // An operator keeps the level-table fallback, so a configured minimum still applies.
+        Some(level) if level >= 4 => levels.allows(node),
+        // A non-operator reaches a node only when the table names it explicitly. Without the
+        // check, the level-0 inheritance would silently grant every unset subcommand.
+        Some(_) => config.permissions.level_for(node).is_some() && levels.allows(node),
+        None => false,
+    }
 }
 
 fn require(
@@ -292,6 +300,9 @@ fn lookup(
     let flags = parsed.flags;
     let mut filter = parsed.filter;
     if let Err(result) = grant(service, actor, server, &mut filter) {
+        return result;
+    }
+    if let Err(result) = apply_area(service, actor, &mut filter, rest, sink) {
         return result;
     }
     let world = actor_world(actor, server, &filter);
@@ -503,6 +514,78 @@ fn rows_for(service: &CoreProtectService) -> u32 {
     service.config().lookup_rows.clamp(1, MAX_PAGE_SIZE)
 }
 
+/// Read every matching row, one 1,000-row page at a time.
+///
+/// A move must never stop at the first page: CoreProtect rolls back every row the filter matched.
+fn query_all<T>(
+    mut fetch: impl FnMut(u32, u32) -> Result<Vec<T>, crate::store::StoreError>,
+) -> Result<Vec<T>, String> {
+    const PAGE: u32 = 1_000;
+    let mut all = Vec::new();
+    let mut offset = 0u32;
+    loop {
+        let batch = fetch(PAGE, offset).map_err(|error| error.to_string())?;
+        let count = u32::try_from(batch.len()).unwrap_or(u32::MAX);
+        all.extend(batch);
+        if count < PAGE {
+            return Ok(all);
+        }
+        offset = offset.saturating_add(count);
+    }
+}
+
+/// Apply `default_radius` when the user omitted `r:` and refuse an explicit radius above the cap.
+fn apply_area(
+    service: &CoreProtectService,
+    actor: &CommandActor,
+    filter: &mut Filter,
+    rest: &str,
+    sink: &mut dyn MessageSink,
+) -> Result<(), CommandResult> {
+    let config = service.config();
+    let explicit = rest.split_whitespace().any(|token| {
+        let lower = token.to_ascii_lowercase();
+        lower.starts_with("r:") || lower.starts_with("radius:")
+    });
+    if explicit {
+        if let Some(area) = filter.radius
+            && config.max_radius > 0
+            && area.radius > config.max_radius
+        {
+            reply(
+                sink,
+                &format!(
+                    "Radius {} exceeds the configured maximum of {}.",
+                    area.radius, config.max_radius
+                ),
+            );
+            return Err(CommandResult::Usage(
+                "/co lookup|rollback|restore ... (radius at most the configured maximum)"
+                    .to_owned(),
+            ));
+        }
+        return Ok(());
+    }
+    if filter.global {
+        return Ok(());
+    }
+    if let Some(area) = filter.radius.as_mut() {
+        // `c:` gave a center without `r:`; keep the center and use the default reach.
+        area.radius = config.default_radius;
+        return Ok(());
+    }
+    let Some(location) = actor.location() else {
+        return Ok(());
+    };
+    let pos = location.block_pos();
+    filter.radius = Some(RadiusFilter {
+        center: Position::new(pos.x, pos.y, pos.z),
+        radius: config.default_radius,
+        height: None,
+    });
+    Ok(())
+}
+
 fn grant(
     service: &CoreProtectService,
     actor: &CommandActor,
@@ -551,38 +634,38 @@ fn change(
     if let Err(result) = grant(service, actor, server, &mut filter) {
         return result;
     }
+    if let Err(result) = apply_area(service, actor, &mut filter, rest, sink) {
+        return result;
+    }
     let world = actor_world(actor, server, &filter);
     let order = match direction {
         Direction::Rollback => Order::NewestFirst,
         Direction::Restore => Order::OldestFirst,
     };
-    let limit = 1_000;
-    let blocks = match service.blocks(&world, filter.clone(), order, limit, 0) {
-        Ok(rows) => rows,
-        Err(error) => {
-            reply(sink, &format!("Query failed: {error}"));
-            return CommandResult::Error(error.to_string());
+    let block_filter = filter.clone();
+    let container_filter = filter.clone();
+    let entity_filter = filter.clone();
+    let item_filter = filter;
+    let blocks = query_all(|limit, offset| {
+        service.blocks(&world, block_filter.clone(), order, limit, offset)
+    });
+    let containers = query_all(|limit, offset| {
+        service.containers(&world, container_filter.clone(), limit, offset)
+    });
+    let entities =
+        query_all(|limit, offset| service.entities(&world, entity_filter.clone(), limit, offset));
+    let items =
+        query_all(|limit, offset| service.items(&world, item_filter.clone(), order, limit, offset));
+    let (blocks, containers, entities, items) = match (blocks, containers, entities, items) {
+        (Ok(blocks), Ok(containers), Ok(entities), Ok(items)) => {
+            (blocks, containers, entities, items)
         }
-    };
-    let containers = match service.containers(&world, filter.clone(), limit, 0) {
-        Ok(rows) => rows,
-        Err(error) => {
+        (Err(error), _, _, _)
+        | (_, Err(error), _, _)
+        | (_, _, Err(error), _)
+        | (_, _, _, Err(error)) => {
             reply(sink, &format!("Query failed: {error}"));
-            return CommandResult::Error(error.to_string());
-        }
-    };
-    let entities = match service.entities(&world, filter.clone(), limit, 0) {
-        Ok(rows) => rows,
-        Err(error) => {
-            reply(sink, &format!("Query failed: {error}"));
-            return CommandResult::Error(error.to_string());
-        }
-    };
-    let items = match service.items(&world, filter, order, limit, 0) {
-        Ok(rows) => rows,
-        Err(error) => {
-            reply(sink, &format!("Query failed: {error}"));
-            return CommandResult::Error(error.to_string());
+            return CommandResult::Error(error);
         }
     };
     let pending = PendingRollback {
@@ -629,10 +712,19 @@ fn change(
         Direction::Rollback => "Rolled back",
         Direction::Restore => "Restored",
     };
+    let partial = if counts.failed() > 0 {
+        format!(
+            " WARNING: applied {} of {} row(s); the rest could not be written.",
+            counts.total(),
+            counts.attempted
+        )
+    } else {
+        String::new()
+    };
     reply(
         sink,
         &format!(
-            "{verb} {} row(s) in {} chunk(s) [rollback #{id}]: {} block(s), {} container(s), {} entity(ies), {} item(s). Use /co undo within the session to revert.",
+            "{verb} {} row(s) in {} chunk(s) [rollback #{id}]: {} block(s), {} container(s), {} entity(ies), {} item(s). Use /co undo within the session to revert.{partial}",
             counts.total(),
             counts.chunks,
             counts.blocks,
@@ -674,16 +766,27 @@ fn apply(
                 Direction::Rollback => "Rolled back",
                 Direction::Restore => "Restored",
             };
+            let partial = if counts.failed() > 0 {
+                format!(
+                    " WARNING: applied {} of {} row(s); the rest could not be written.",
+                    counts.total(),
+                    counts.attempted
+                )
+            } else {
+                String::new()
+            };
             reply(
                 sink,
                 &format!(
-                    "{verb} {} row(s) in {} chunk(s) [rollback #{id}].",
+                    "{verb} {} row(s) in {} chunk(s) [rollback #{id}].{partial}",
                     counts.total(),
                     counts.chunks
                 ),
             );
         }
         Err(error) => {
+            // The move never committed; leave the preview in place so the moderator can retry.
+            service.set_preview(pending);
             reply(sink, &format!("Apply failed: {error}"));
             return CommandResult::Error(error);
         }
@@ -716,6 +819,18 @@ fn undo(
     }
     match service.undo_last(server) {
         Ok(Some((info, counts))) => {
+            if counts.failed() > 0 {
+                reply(
+                    sink,
+                    &format!(
+                        "Undo of rollback #{} incomplete: applied {} of {} row(s); the move stays pending, run /co undo again to finish.",
+                        info.id,
+                        counts.total(),
+                        counts.attempted
+                    ),
+                );
+                return CommandResult::Error("undo incomplete".to_owned());
+            }
             reply(
                 sink,
                 &format!(
@@ -776,15 +891,28 @@ fn purge(
     let before = unix_now().saturating_sub(seconds);
     match service.purge_before(before) {
         Ok(rows) => {
-            let suffix = if optimize {
-                " (VACUUM is left to the next checkpoint)"
+            if optimize {
+                match service.optimize() {
+                    Ok(()) => reply(
+                        sink,
+                        &format!(
+                            "Purged {rows} row(s) older than {seconds}s; database compacted (VACUUM)."
+                        ),
+                    ),
+                    Err(error) => {
+                        reply(
+                            sink,
+                            &format!("Purged {rows} row(s), but compaction failed: {error}"),
+                        );
+                        return CommandResult::Error(error);
+                    }
+                }
             } else {
-                ""
-            };
-            reply(
-                sink,
-                &format!("Purged {rows} row(s) older than {seconds}s{suffix}."),
-            );
+                reply(
+                    sink,
+                    &format!("Purged {rows} row(s) older than {seconds}s."),
+                );
+            }
             CommandResult::Ok(None)
         }
         Err(error) => {
@@ -1094,44 +1222,49 @@ fn network_debug(
     CommandResult::Ok(None)
 }
 
-/// Parse a CP duration such as `30m`, `2.5h`, `5d2h` or `1w`.
+/// Parse a CP duration such as `30m`, `2.5h`, `5d2h`, `3mo` or `1w`.
 fn parse_duration(input: &str) -> Option<i64> {
     let input = input.trim();
     if input.is_empty() {
         return None;
     }
+    let bytes = input.as_bytes();
+    let mut cursor = 0;
     let mut total = 0.0_f64;
-    let mut number = String::new();
-    for character in input.chars() {
-        if character.is_ascii_digit() || character == '.' {
-            number.push(character);
-            continue;
+    while cursor < bytes.len() {
+        let start = cursor;
+        while cursor < bytes.len() && (bytes[cursor].is_ascii_digit() || bytes[cursor] == b'.') {
+            cursor += 1;
         }
-        if number.is_empty() {
+        if cursor == start {
             return None;
         }
-        let value: f64 = number.parse().ok()?;
-        let multiplier = match character.to_ascii_lowercase() {
-            's' => 1.0,
-            'm' => 60.0,
-            'h' => 3_600.0,
-            'd' => 86_400.0,
-            'w' => 604_800.0,
-            'o' => 2_592_000.0,
-            'y' => 31_536_000.0,
-            _ => return None,
+        let value: f64 = input[start..cursor].parse().ok()?;
+        // `mo` must be tested before the single-letter `m`, as in query.rs.
+        let (multiplier, next) = if input[cursor..].starts_with("mo") {
+            (2_592_000.0, cursor + 2)
+        } else if cursor < bytes.len() {
+            let multiplier = match bytes[cursor].to_ascii_lowercase() {
+                b's' => 1.0,
+                b'm' => 60.0,
+                b'h' => 3_600.0,
+                b'd' => 86_400.0,
+                b'w' => 604_800.0,
+                b'y' => 31_536_000.0,
+                _ => return None,
+            };
+            (multiplier, cursor + 1)
+        } else {
+            // A trailing bare number is a count of seconds, as CP accepts.
+            (1.0, cursor)
         };
         total += value * multiplier;
-        number.clear();
+        cursor = next;
     }
-    // A trailing bare number is a count of seconds, as CP accepts.
-    if !number.is_empty() {
-        total += number.parse::<f64>().ok()?;
-    }
-    if total <= 0.0 {
+    if !total.is_finite() || total <= 0.0 {
         return None;
     }
-    Some(total as i64)
+    Some(total.round() as i64)
 }
 
 #[allow(dead_code)]

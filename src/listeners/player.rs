@@ -15,7 +15,9 @@ use super::{
     block_at, block_material, entity_snapshot, log, player_name, player_place, position, toggles,
 };
 use crate::config::CoreProtectConfig;
-use crate::inspect::{Click, DEFAULT_PAGE_SIZE, Face, Lookup, format_inspection, inspect_target};
+use crate::inspect::{
+    Click, DEFAULT_PAGE_SIZE, Face, Lookup, format_inspection, format_row, inspect_target,
+};
 use crate::pipeline::LogPipeline;
 use crate::store::{BlockRow, ContainerRow};
 use crate::types::{
@@ -24,6 +26,8 @@ use crate::types::{
 };
 
 const QUERY_WAIT: Duration = Duration::from_millis(100);
+/// History rows read for one click, so `/co i page:n` can page past the first screen.
+const INSPECTION_LIMIT: u32 = 1_000;
 
 pub(crate) fn register(
     ctx: &mut PluginContext<'_>,
@@ -215,22 +219,24 @@ fn handle_interact(
             .map(|config| config.lookup_rows)
             .unwrap_or(DEFAULT_PAGE_SIZE);
         let rows = match target.lookup {
-            Lookup::Block => query_blocks(pipeline, &world, target.position, page_size),
+            Lookup::Block => query_blocks(pipeline, &world, target.position, INSPECTION_LIMIT),
             Lookup::Container => {
-                match query_containers(pipeline, &world, target.position, page_size) {
+                match query_containers(pipeline, &world, target.position, INSPECTION_LIMIT) {
                     Some(rows) if !rows.is_empty() => {
                         Some(rows.into_iter().map(container_row).collect())
                     }
                     // A right click on a plain block has no container history. Show that block's
                     // block history instead, falling back to the clicked block when the face
                     // position is empty too.
-                    _ => query_blocks(pipeline, &world, target.position, page_size)
+                    _ => query_blocks(pipeline, &world, target.position, INSPECTION_LIMIT)
                         .filter(|rows| !rows.is_empty())
-                        .or_else(|| query_blocks(pipeline, &world, position(clicked), page_size)),
+                        .or_else(|| {
+                            query_blocks(pipeline, &world, position(clicked), INSPECTION_LIMIT)
+                        }),
                 }
             }
         };
-        send_inspection(server, player, rows, page_size);
+        send_inspection(server, player, &user, rows, page_size);
         return;
     }
 
@@ -303,12 +309,23 @@ fn container_row(row: ContainerRow) -> BlockRow {
 fn send_inspection(
     server: &mut dyn ServerContext,
     player: PlayerId,
+    user: &str,
     rows: Option<Vec<BlockRow>>,
     page_size: u32,
 ) {
+    let now = unix_now();
     let lines = match rows {
         Some(rows) => {
-            let view = format_inspection(&rows, unix_now(), 1, page_size);
+            // Cache the whole history under the player so `/co i page:n` and `/co page n` page the
+            // inspection instead of whichever lookup ran last.
+            if let Some(service) = server
+                .services()
+                .get::<crate::sdk_plugin::CoreProtectService>()
+            {
+                let all = rows.iter().map(|row| format_row(row, now)).collect();
+                service.remember_page(user, all);
+            }
+            let view = format_inspection(&rows, now, 1, page_size);
             let navigation = view.navigation();
             let mut lines = view.lines;
             if let Some(navigation) = navigation {

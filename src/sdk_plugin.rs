@@ -75,11 +75,50 @@ pub struct AppliedCounts {
     pub entities: usize,
     pub items: usize,
     pub chunks: usize,
+    /// The rows the move tried to write, including the ones the world refused.
+    pub attempted: usize,
 }
 
 impl AppliedCounts {
     pub const fn total(self) -> usize {
         self.blocks + self.containers + self.entities + self.items
+    }
+
+    /// Rows whose world write did not land.
+    pub const fn failed(self) -> usize {
+        self.attempted.saturating_sub(self.total())
+    }
+}
+
+/// The row ids one table actually wrote, so only those are flagged in the ledger.
+#[derive(Clone, Debug, Default)]
+struct AppliedIds {
+    ids: Vec<RecordId>,
+    attempted: usize,
+}
+
+/// The per-table write results of one move.
+#[derive(Debug, Default)]
+struct AppliedWorld {
+    blocks: AppliedIds,
+    containers: AppliedIds,
+    entities: AppliedIds,
+    items: AppliedIds,
+}
+
+impl AppliedWorld {
+    fn counts(&self, chunks: usize) -> AppliedCounts {
+        AppliedCounts {
+            blocks: self.blocks.ids.len(),
+            containers: self.containers.ids.len(),
+            entities: self.entities.ids.len(),
+            items: self.items.ids.len(),
+            chunks,
+            attempted: self.blocks.attempted
+                + self.containers.attempted
+                + self.entities.attempted
+                + self.items.attempted,
+        }
     }
 }
 
@@ -91,7 +130,7 @@ pub struct CoreProtectService {
     pipeline: Arc<LogPipeline>,
     inspector: Arc<Mutex<Inspector>>,
     previews: Mutex<HashMap<String, PendingRollback>>,
-    pages: Mutex<HashMap<String, Vec<String>>>,
+    pages: Arc<Mutex<HashMap<String, Vec<String>>>>,
     blacklist: RwLock<Blacklist>,
     network_debug: AtomicBool,
     started: Timestamp,
@@ -134,7 +173,7 @@ impl CoreProtectService {
             pipeline: Arc::new(pipeline),
             inspector: Arc::new(Mutex::new(Inspector::new())),
             previews: Mutex::new(HashMap::new()),
-            pages: Mutex::new(HashMap::new()),
+            pages: Arc::new(Mutex::new(HashMap::new())),
             blacklist: RwLock::new(Blacklist::default()),
             network_debug: AtomicBool::new(false),
             started: unix_now(),
@@ -323,6 +362,12 @@ impl CoreProtectService {
         self.with_pipeline(|pipeline| pipeline.purge_before(before))
     }
 
+    /// Truncate the WAL and `VACUUM` the database after an explicit `/co purge #optimize`.
+    pub fn optimize(&self) -> Result<(), String> {
+        self.with_pipeline(|pipeline| pipeline.optimize())
+            .map_err(|error| error.to_string())
+    }
+
     /// Pause (`false`) or resume (`true`) new log writes.
     pub fn set_paused(&self, paused: bool) -> bool {
         if paused {
@@ -346,7 +391,7 @@ impl CoreProtectService {
         let _ = self.pipeline.shutdown();
         Self::guard(self.inspector.as_ref()).clear();
         Self::guard(&self.previews).clear();
-        Self::guard(&self.pages).clear();
+        Self::guard(self.pages.as_ref()).clear();
     }
 
     // -- inspector ---------------------------------------------------------
@@ -448,11 +493,11 @@ impl CoreProtectService {
     // -- lookup pages ------------------------------------------------------
 
     pub fn remember_page(&self, player: &str, lines: Vec<String>) {
-        Self::guard(&self.pages).insert(Self::player_key(player), lines);
+        Self::guard(self.pages.as_ref()).insert(Self::player_key(player), lines);
     }
 
     pub fn page(&self, player: &str, page: u32, rows: u32) -> Option<(u32, u32, Vec<String>)> {
-        let pages = Self::guard(&self.pages);
+        let pages = Self::guard(self.pages.as_ref());
         let lines = pages.get(&Self::player_key(player))?;
         let row_count = rows.max(1) as usize;
         let total_pages = lines.len().div_ceil(row_count).max(1) as u32;
@@ -486,7 +531,8 @@ impl CoreProtectService {
         let rollback_id = self
             .with_pipeline(|pipeline| pipeline.begin_rollback(user.to_owned(), label.to_owned()))
             .map_err(|error| error.to_string())?;
-        let counts = self.apply_world(server, direction, blocks, containers, entities, items);
+        let applied = self.apply_world(server, direction, blocks, containers, entities, items);
+        let counts = applied.counts(chunks(blocks));
         let state = match direction {
             Direction::Rollback => RollbackState::RolledBack,
             Direction::Restore => RollbackState::Restored,
@@ -494,25 +540,25 @@ impl CoreProtectService {
         self.flag(
             rollback_id,
             crate::types::Table::Block,
-            blocks.iter().map(|row| row.id),
+            applied.blocks.ids.iter().copied(),
             state,
         )?;
         self.flag(
             rollback_id,
             crate::types::Table::Container,
-            containers.iter().map(|row| row.id),
+            applied.containers.ids.iter().copied(),
             state,
         )?;
         self.flag(
             rollback_id,
             crate::types::Table::Entity,
-            entities.iter().map(|row| row.id),
+            applied.entities.ids.iter().copied(),
             state,
         )?;
         self.flag(
             rollback_id,
             crate::types::Table::Item,
-            items.iter().map(|row| row.id),
+            applied.items.ids.iter().copied(),
             state,
         )?;
         Ok((rollback_id, counts))
@@ -558,7 +604,7 @@ impl CoreProtectService {
         } else {
             Direction::Restore
         };
-        let counts = self.apply_world(
+        let applied = self.apply_world(
             server,
             direction,
             &rows.blocks,
@@ -566,8 +612,13 @@ impl CoreProtectService {
             &rows.entities,
             &rows.items,
         );
-        self.with_pipeline(|pipeline| pipeline.finish_undo(info.id))
-            .map_err(|error| error.to_string())?;
+        let counts = applied.counts(chunks(&rows.blocks));
+        // A partial world write must leave the move undoable: retrying `/co undo` is the only
+        // way to finish the rows the world refused.
+        if counts.failed() == 0 {
+            self.with_pipeline(|pipeline| pipeline.finish_undo(info.id))
+                .map_err(|error| error.to_string())?;
+        }
         Ok(Some((info, counts)))
     }
 
@@ -580,16 +631,14 @@ impl CoreProtectService {
         containers: &[ContainerRow],
         entities: &[EntityRow],
         items: &[ItemRow],
-    ) -> AppliedCounts {
-        let block_count = apply_blocks(server, direction, blocks);
-        AppliedCounts {
-            blocks: block_count,
-            chunks: chunks(blocks),
+    ) -> AppliedWorld {
+        AppliedWorld {
+            blocks: apply_blocks(server, direction, blocks),
             containers: apply_containers(server, direction, containers),
             entities: if self.config().rollback_entities {
                 apply_entities(server, direction, entities)
             } else {
-                0
+                AppliedIds::default()
             },
             items: apply_items(server, direction, items),
         }
@@ -611,8 +660,15 @@ fn world_id(name: &str) -> Option<SdkWorldId> {
     SdkWorldId::new(name).ok()
 }
 
-fn apply_blocks(server: &mut dyn ServerContext, direction: Direction, rows: &[BlockRow]) -> usize {
-    let mut applied = 0;
+fn apply_blocks(
+    server: &mut dyn ServerContext,
+    direction: Direction,
+    rows: &[BlockRow],
+) -> AppliedIds {
+    let mut applied = AppliedIds {
+        attempted: rows.len(),
+        ..AppliedIds::default()
+    };
     let mut by_world: Vec<(String, Vec<BlockRow>)> = Vec::new();
     for row in rows {
         match by_world.iter_mut().find(|(world, _)| world == &row.world) {
@@ -637,7 +693,7 @@ fn apply_blocks(server: &mut dyn ServerContext, direction: Direction, rows: &[Bl
                 };
                 let pos = BlockPos::new(step.pos.x, step.pos.y, step.pos.z);
                 if world.set_block(pos, state).is_ok() {
-                    applied += 1;
+                    applied.ids.push(step.record);
                 }
             }
         });
@@ -645,12 +701,43 @@ fn apply_blocks(server: &mut dyn ServerContext, direction: Direction, rows: &[Bl
     applied
 }
 
+/// Rebuild an item stack, carrying `item_nbt` back into the SDK's component map.
+///
+/// The SDK has no raw-SNBT constructor, but `ItemStack.components.custom_data` preserves the
+/// payload under `coreprotect:item_nbt`, and the common `Damage` key maps to the typed component,
+/// so an undo never silently drops the logged metadata.
+fn restoration_stack(material: MaterialId, amount: u8, nbt: Option<&str>) -> Option<ItemStack> {
+    let mut stack = ItemStack::new(material, amount).ok()?;
+    if let Some(nbt) = nbt {
+        if let Some(damage) = parse_nbt_damage(nbt) {
+            stack = stack.with_damage(damage);
+        }
+        if let Ok(key) = sunrise_plugin_sdk::pdc::NamespacedKey::new("coreprotect", "item_nbt") {
+            stack.components.custom_data.set(
+                key,
+                sunrise_plugin_sdk::pdc::PdcValue::String(nbt.to_owned()),
+            );
+        }
+    }
+    Some(stack)
+}
+
+/// Read the integer after `Damage:` out of a `{Damage:5,...}` NBT snapshot.
+fn parse_nbt_damage(nbt: &str) -> Option<u32> {
+    let rest = nbt.split("Damage:").nth(1)?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
 fn apply_containers(
     server: &mut dyn ServerContext,
     direction: Direction,
     rows: &[ContainerRow],
-) -> usize {
-    let mut applied = 0;
+) -> AppliedIds {
+    let mut applied = AppliedIds {
+        attempted: rows.len(),
+        ..AppliedIds::default()
+    };
     for row in rows {
         let Some(world_id) = world_id(&row.world) else {
             continue;
@@ -666,22 +753,26 @@ fn apply_containers(
             (Direction::Restore, _) => false,
         };
         let pos = BlockPos::new(row.pos.x, row.pos.y, row.pos.z);
-        let mut ok = false;
+        let mut wrote = false;
         server.with_world(&world_id, &mut |world| {
-            ok = world.with_container(pos, &mut |inventory| {
-                if adding {
-                    if let Ok(stack) =
-                        ItemStack::new(material.clone(), u8::try_from(amount).unwrap_or(u8::MAX))
-                    {
-                        let _ = inventory.add_item(stack, 64);
-                    }
+            let found = world.with_container(pos, &mut |inventory| {
+                wrote = if adding {
+                    restoration_stack(
+                        material.clone(),
+                        u8::try_from(amount).unwrap_or(u8::MAX),
+                        row.item_nbt.as_deref(),
+                    )
+                    // `None` means the whole stack fit; leftover items are a partial write.
+                    .is_some_and(|stack| inventory.add_item(stack, 64).is_none())
                 } else {
-                    inventory.remove_item(&material, amount);
-                }
-                applied += 1;
+                    inventory.remove_item(&material, amount) >= amount
+                };
             });
+            wrote &= found;
         });
-        let _ = ok;
+        if wrote {
+            applied.ids.push(row.id);
+        }
     }
     applied
 }
@@ -690,8 +781,11 @@ fn apply_entities(
     server: &mut dyn ServerContext,
     direction: Direction,
     rows: &[EntityRow],
-) -> usize {
-    let mut applied = 0;
+) -> AppliedIds {
+    let mut applied = AppliedIds {
+        attempted: rows.len(),
+        ..AppliedIds::default()
+    };
     for row in rows {
         let Some(world_id) = world_id(&row.world) else {
             continue;
@@ -708,6 +802,7 @@ fn apply_entities(
             (Direction::Restore, Action::EntityKill) => false,
             (Direction::Restore, _) => true,
         };
+        let mut wrote = false;
         server.with_world(&world_id, &mut |world| {
             if spawn {
                 let data = row.entity_nbt.as_deref().map(|nbt| {
@@ -717,7 +812,7 @@ fn apply_entities(
                     .spawn_entity_with_data(&row.entity_type, location.clone(), data)
                     .is_ok()
                 {
-                    applied += 1;
+                    wrote = true;
                 }
             } else {
                 let bounds = BoundingBox::new(
@@ -733,17 +828,27 @@ fn apply_entities(
                     .collect();
                 for id in ids {
                     if world.remove_entity(sunrise_plugin_sdk::entity::EntityId::new(id)) {
-                        applied += 1;
+                        wrote = true;
                     }
                 }
             }
         });
+        if wrote {
+            applied.ids.push(row.id);
+        }
     }
     applied
 }
 
-fn apply_items(server: &mut dyn ServerContext, direction: Direction, rows: &[ItemRow]) -> usize {
-    let mut applied = 0;
+fn apply_items(
+    server: &mut dyn ServerContext,
+    direction: Direction,
+    rows: &[ItemRow],
+) -> AppliedIds {
+    let mut applied = AppliedIds {
+        attempted: rows.len(),
+        ..AppliedIds::default()
+    };
     for row in rows {
         let Some(world_id) = world_id(&row.world) else {
             continue;
@@ -761,16 +866,17 @@ fn apply_items(server: &mut dyn ServerContext, direction: Direction, rows: &[Ite
             (Direction::Restore, Action::ItemAdd) => true,
             (Direction::Restore, _) => false,
         };
+        let mut wrote = false;
         server.with_world(&world_id, &mut |world| {
             if drop {
                 let Ok(material) = MaterialId::parse(&row.material) else {
                     return;
                 };
                 let amount = u8::try_from(row.amount.unsigned_abs()).unwrap_or(u8::MAX);
-                if let Ok(stack) = ItemStack::new(material, amount)
+                if let Some(stack) = restoration_stack(material, amount, row.item_nbt.as_deref())
                     && world.drop_item(location.clone(), stack).is_ok()
                 {
-                    applied += 1;
+                    wrote = true;
                 }
             } else {
                 let bounds = BoundingBox::new(
@@ -783,13 +889,39 @@ fn apply_items(server: &mut dyn ServerContext, direction: Direction, rows: &[Ite
                     .filter(|entity| entity.kind.key() == "item")
                     .map(|entity| entity.id)
                     .collect();
-                for id in ids {
-                    if world.remove_entity(sunrise_plugin_sdk::entity::EntityId::new(id)) {
-                        applied += 1;
+                // One log row is one dropped stack: remove a single item entity instead of every
+                // stack in the cube. When the row carries item data, prefer the entity carrying
+                // that payload so an unrelated nearby drop survives.
+                let expected = row.item_nbt.as_deref().map(|nbt| {
+                    crate::listeners::unhex(nbt).unwrap_or_else(|| nbt.as_bytes().to_vec())
+                });
+                let mut chosen = None;
+                if let Some(expected) = expected.as_deref() {
+                    for id in &ids {
+                        let mut matches = false;
+                        world.with_entity(
+                            sunrise_plugin_sdk::entity::EntityId::new(*id),
+                            &mut |entity| {
+                                matches = entity.persistent_data() == Some(expected);
+                            },
+                        );
+                        if matches {
+                            chosen = Some(*id);
+                            break;
+                        }
                     }
+                }
+                let chosen = chosen.or_else(|| ids.first().copied());
+                if let Some(id) = chosen
+                    && world.remove_entity(sunrise_plugin_sdk::entity::EntityId::new(id))
+                {
+                    wrote = true;
                 }
             }
         });
+        if wrote {
+            applied.ids.push(row.id);
+        }
     }
     applied
 }
@@ -849,8 +981,17 @@ impl Plugin for CoreProtectPlugin {
             .check()
             .map_err(|error| SdkError::ConfigError(error.to_owned()))?;
         let service = Arc::new(
-            CoreProtectService::open(ctx.data_dir(), config).map_err(SdkError::PluginError)?,
+            CoreProtectService::open(ctx.data_dir(), config.clone())
+                .map_err(SdkError::PluginError)?,
         );
+        // The listener guard reads this on every event, so the file must be live before the first
+        // event, not only after an operator runs `/co reload`.
+        let blacklist = read_blacklist(service.data_dir(), config.blacklist.as_deref())
+            .map_err(SdkError::PluginError)?;
+        *service
+            .blacklist
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = blacklist;
         ctx.register_service(Arc::clone(&service))?;
         crate::commands::register(ctx, Arc::clone(&service))?;
         crate::listeners::register_listeners(
@@ -871,6 +1012,19 @@ impl Plugin for CoreProtectPlugin {
     }
 }
 
+/// Read the configured blacklist, defaulting to `<data_dir>/blacklist.txt`.
+///
+/// A missing file is an empty blacklist; any other read error aborts the load so an operator sees
+/// a typo in the path instead of silently un-blacklisting a server.
+fn read_blacklist(data_dir: &Path, configured: Option<&str>) -> Result<Blacklist, String> {
+    let path = data_dir.join(configured.unwrap_or("blacklist.txt"));
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Ok(Blacklist::parse(&text).0),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Blacklist::default()),
+        Err(error) => Err(format!("read {}: {error}", path.display())),
+    }
+}
+
 /// Reload `[coreprotect]` and the blacklist without reopening the database.
 pub fn reload_config(
     store: &dyn ConfigStore,
@@ -878,17 +1032,7 @@ pub fn reload_config(
 ) -> Result<CoreProtectConfig, String> {
     let config = load_config(store);
     config.check()?;
-    let blacklist = match config.blacklist.as_deref() {
-        Some(path) => {
-            let path = service.data_dir().join(path);
-            match std::fs::read_to_string(&path) {
-                Ok(text) => Blacklist::parse(&text).0,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Blacklist::default(),
-                Err(error) => return Err(format!("read {}: {error}", path.display())),
-            }
-        }
-        None => Blacklist::default(),
-    };
+    let blacklist = read_blacklist(service.data_dir(), config.blacklist.as_deref())?;
     *service
         .config
         .write()

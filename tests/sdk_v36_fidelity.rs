@@ -37,13 +37,14 @@ use sunrise_plugin_sdk::item::{ItemStack, MaterialId};
 use sunrise_plugin_sdk::live_host::LiveServerHost;
 use sunrise_plugin_sdk::manager::{PluginManager, PluginState};
 use sunrise_plugin_sdk::pdc::NamespacedKey;
+use sunrise_plugin_sdk::permission::{MapPermissionProvider, Tristate};
 use sunrise_plugin_sdk::player::MockPlayer;
 use sunrise_plugin_sdk::plugin::CommandResult;
 use sunrise_plugin_sdk::prelude::*;
 use sunrise_plugin_sdk::spatial::{BlockPos, Location, Vec3};
 use sunrise_plugin_sdk::world::{BlockState, MockWorld};
 
-use sunrise_coreprotect::types::{Action, Position};
+use sunrise_coreprotect::types::{Action, BlockRecord, LogEvent, Position};
 
 struct TempDir {
     path: PathBuf,
@@ -90,7 +91,25 @@ impl Rig {
     }
 
     fn with_containers(label: &str, containers: Vec<(BlockPos, Inventory)>) -> SdkResult<Self> {
+        Self::build(label, containers, None)
+    }
+
+    fn with_blacklist(label: &str, contents: &str) -> SdkResult<Self> {
+        Self::build(label, Vec::new(), Some(contents))
+    }
+
+    fn build(
+        label: &str,
+        containers: Vec<(BlockPos, Inventory)>,
+        blacklist: Option<&str>,
+    ) -> SdkResult<Self> {
         let data_dir = TempDir::new(label);
+        if let Some(contents) = blacklist {
+            let plugin_dir = data_dir.path().join(PLUGIN_NAME);
+            std::fs::create_dir_all(&plugin_dir).expect("create plugin data dir");
+            std::fs::write(plugin_dir.join("blacklist.txt"), contents)
+                .expect("write blacklist before on_enable");
+        }
         let mut manager = PluginManager::new();
         manager.register(Box::new(CoreProtectPlugin::new()))?;
 
@@ -131,6 +150,24 @@ impl Rig {
         let result = dispatcher.dispatch(&self.actor, &mut self.host, line, &mut sink);
         *self.host.commands_mut() = dispatcher;
         result.map(|result| (result, sink.messages().to_vec()))
+    }
+
+    fn set_op(&mut self, op: bool) {
+        self.host
+            .server_mut()
+            .with_player(self.player, &mut |player| {
+                player.set_op(op);
+            });
+    }
+
+    fn allow(&mut self, nodes: &[&str]) {
+        let mut permissions = MapPermissionProvider::new();
+        for node in nodes {
+            permissions.set(self.player, *node, Tristate::True);
+        }
+        self.host
+            .server_mut()
+            .set_permission_provider(Box::new(permissions));
     }
 
     fn run_ok(&mut self, line: &str) -> Vec<String> {
@@ -358,7 +395,7 @@ fn live_block_events_roll_back_undo_and_restore() -> SdkResult<()> {
     assert_eq!(rig.block(placed).material, stone());
     assert_eq!(rig.block(broken).material, MaterialId::AIR);
 
-    let messages = rig.run_ok("/co rollback");
+    let messages = rig.run_ok("/co rollback r:#global");
     assert!(
         messages.iter().any(|line| line.contains("Rolled back")),
         "{messages:?}"
@@ -459,7 +496,7 @@ fn live_container_clicks_and_open_close_roll_back() -> SdkResult<()> {
     assert_eq!(rig.container_count(clicked, &diamond), 4);
     assert_eq!(rig.container_count(closed, &diamond), 4);
 
-    let messages = rig.run_ok("/co rollback");
+    let messages = rig.run_ok("/co rollback r:#global");
     assert!(
         messages.iter().any(|line| line.contains("Rolled back")),
         "{messages:?}"
@@ -491,7 +528,7 @@ fn live_entity_death_rolls_back_with_persistent_data() -> SdkResult<()> {
     rig.flush();
     assert!(rig.entity_kinds(pos).is_empty());
 
-    let messages = rig.run_ok("/co rollback");
+    let messages = rig.run_ok("/co rollback r:#global");
     assert!(
         messages.iter().any(|line| line.contains("Rolled back")),
         "{messages:?}"
@@ -564,7 +601,7 @@ fn preview_can_be_cancelled_or_applied() -> SdkResult<()> {
     dispatch_event(&mut rig.host, &mut place)?;
     rig.flush();
 
-    let messages = rig.run_ok("/co rb #preview");
+    let messages = rig.run_ok("/co rb #preview r:#global");
     assert!(
         messages.iter().any(|line| line.contains("Previewing")),
         "{messages:?}"
@@ -576,7 +613,7 @@ fn preview_can_be_cancelled_or_applied() -> SdkResult<()> {
     );
     assert_eq!(rig.block(pos).material, stone());
 
-    let messages = rig.run_ok("/co rb #preview");
+    let messages = rig.run_ok("/co rb #preview r:#global");
     assert!(
         messages.iter().any(|line| line.contains("Previewing")),
         "{messages:?}"
@@ -856,6 +893,127 @@ fn new_listener_toggles_silence_their_families() -> SdkResult<()> {
         .items(world.as_ref(), Filter::default(), Order::NewestFirst, 10, 0)
         .expect("read item rows");
     assert!(items.is_empty(), "item-drop toggle did not silence the row");
+
+    rig.teardown()
+}
+
+#[test]
+fn non_op_helper_needs_explicit_nodes_for_each_subcommand() -> SdkResult<()> {
+    let mut rig = Rig::new("permissions")?;
+    rig.set_op(false);
+    rig.allow(&["coreprotect.inspect", "coreprotect.lookup"]);
+
+    let messages = rig.run_ok("/co l");
+    assert!(
+        messages.iter().any(|line| line.contains("No rows matched")),
+        "{messages:?}"
+    );
+
+    let (result, messages) = rig.dispatch("/co i")?;
+    assert!(result.is_ok(), "{result:?} {messages:?}");
+    assert!(rig.service.inspector_enabled("Steve"));
+    assert!(
+        messages
+            .iter()
+            .any(|line| line.contains("Inspector enabled")),
+        "{messages:?}"
+    );
+
+    let (result, messages) = rig.dispatch("/co rb")?;
+    assert!(
+        matches!(result, CommandResult::Denied(_)),
+        "non-op rollback was allowed: {result:?} {messages:?}"
+    );
+    let (result, messages) = rig.dispatch("/co purge t:1s")?;
+    assert!(
+        matches!(result, CommandResult::Denied(_)),
+        "non-op purge was allowed: {result:?} {messages:?}"
+    );
+
+    rig.teardown()
+}
+
+#[test]
+fn blacklist_loaded_on_enable_skips_logging() -> SdkResult<()> {
+    let mut rig = Rig::with_blacklist("blacklist-enable", "Steve\n")?;
+    let pos = BlockPos::new(12, 64, 12);
+    rig.set_block(pos, stone_state());
+    let mut place = place_event(&rig.world, pos, rig.player);
+    dispatch_event(&mut rig.host, &mut place)?;
+    rig.flush();
+
+    let world = rig.world.to_string();
+    let blocks = rig
+        .service
+        .blocks(&world, Filter::default(), Order::NewestFirst, 100, 0)
+        .expect("read block rows");
+    assert!(
+        blocks.is_empty(),
+        "blacklist.txt was not loaded during on_enable: {blocks:?}"
+    );
+
+    rig.teardown()
+}
+
+#[test]
+fn purge_optimize_compacts_the_database() -> SdkResult<()> {
+    let mut rig = Rig::new("purge-optimize")?;
+    let database = rig.service.database().to_path_buf();
+    assert!(database.is_file(), "database missing before purge");
+
+    let messages = rig.run_ok("/co purge t:1s #optimize");
+    assert!(
+        messages.iter().any(|line| line.contains("compacted")),
+        "{messages:?}"
+    );
+    assert!(database.is_file(), "optimize removed the database");
+
+    rig.teardown()
+}
+
+#[test]
+fn rollback_applies_every_row_past_the_thousand_row_page() -> SdkResult<()> {
+    let mut rig = Rig::new("bulk-rollback")?;
+    let mut positions = Vec::new();
+    'fill: for y in 60..=63 {
+        for x in 0..=18 {
+            for z in 0..=18 {
+                positions.push(BlockPos::new(x, y, z));
+                if positions.len() == 1_050 {
+                    break 'fill;
+                }
+            }
+        }
+    }
+    assert_eq!(positions.len(), 1_050);
+
+    let world = rig.world.to_string();
+    for pos in &positions {
+        rig.set_block(*pos, stone_state());
+        let mut record = BlockRecord::new(
+            "Steve",
+            world.clone(),
+            Position::new(pos.x, pos.y, pos.z),
+            Action::BlockPlace,
+        );
+        record.old_mat = Some("minecraft:air".to_owned());
+        record.new_mat = Some("minecraft:stone".to_owned());
+        rig.service.log(LogEvent::Block(record));
+    }
+    rig.flush();
+
+    let messages = rig.run_ok("/co rollback r:#global");
+    assert!(
+        messages.iter().any(|line| line.contains("1050 row(s)")),
+        "rollback stopped at the page cap: {messages:?}"
+    );
+    for pos in positions.iter().step_by(137) {
+        assert_eq!(
+            rig.block(*pos).material,
+            MaterialId::AIR,
+            "row at {pos:?} was not rolled back"
+        );
+    }
 
     rig.teardown()
 }
