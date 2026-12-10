@@ -10,7 +10,7 @@ use sunrise_plugin_sdk::events::player::PlayerArmorStandManipulateEvent;
 use sunrise_plugin_sdk::inventory::InventoryAction;
 use sunrise_plugin_sdk::prelude::*;
 
-use super::{entity_snapshot, player_name, player_place, position, toggles};
+use super::{entity_snapshot, log, player_name, player_place, position, toggles};
 use crate::config::CoreProtectConfig;
 use crate::pipeline::LogPipeline;
 use crate::types::{Action, ContainerRecord, LogEvent};
@@ -23,17 +23,23 @@ struct OpenContainer {
 }
 
 #[derive(Default)]
-struct OpenContainers {
+pub(crate) struct OpenContainers {
     entries: std::collections::HashMap<PlayerId, OpenContainer>,
+}
+
+impl OpenContainers {
+    /// Drop a player's snapshot, e.g. when they quit before closing the container.
+    pub(crate) fn forget(&mut self, player: PlayerId) -> bool {
+        self.entries.remove(&player).is_some()
+    }
 }
 
 pub(crate) fn register(
     ctx: &mut PluginContext<'_>,
     pipeline: Arc<LogPipeline>,
     config: Arc<RwLock<CoreProtectConfig>>,
+    open: Arc<Mutex<OpenContainers>>,
 ) {
-    let open = Arc::new(Mutex::new(OpenContainers::default()));
-
     {
         let open = Arc::clone(&open);
         let config = Arc::clone(&config);
@@ -70,6 +76,7 @@ pub(crate) fn register(
             let after = snapshot(server, &session.world, session.pos);
             let user = player_name(server, event.player);
             log_diff(
+                server,
                 &pipeline,
                 &user,
                 &session.world,
@@ -145,7 +152,7 @@ pub(crate) fn register(
                     item.material.to_string(),
                     amount,
                 );
-                pipeline.log(LogEvent::Container(record));
+                log(server, &pipeline, LogEvent::Container(record));
             },
         );
     }
@@ -173,7 +180,7 @@ pub(crate) fn register(
                     result.material.to_string(),
                     -i64::from(result.amount),
                 );
-                pipeline.log(LogEvent::Container(record));
+                log(server, &pipeline, LogEvent::Container(record));
             },
         );
     }
@@ -201,7 +208,7 @@ pub(crate) fn register(
                         item.material.to_string(),
                         i64::from(item.amount),
                     );
-                    pipeline.log(LogEvent::Container(record));
+                    log(server, &pipeline, LogEvent::Container(record));
                 }
                 if let Some(item) = event
                     .armor_stand_item
@@ -216,7 +223,7 @@ pub(crate) fn register(
                         item.material.to_string(),
                         -i64::from(item.amount),
                     );
-                    pipeline.log(LogEvent::Container(record));
+                    log(server, &pipeline, LogEvent::Container(record));
                 }
             },
         );
@@ -242,6 +249,7 @@ fn snapshot(
 }
 
 fn log_diff(
+    server: &dyn ServerContext,
     pipeline: &LogPipeline,
     user: &str,
     world: &WorldId,
@@ -270,6 +278,28 @@ fn log_diff(
             material.clone(),
             delta,
         );
-        pipeline.log(LogEvent::Container(record));
+        log(server, pipeline, LogEvent::Container(record));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forgetting_a_quitting_player_drops_the_snapshot() {
+        let player = PlayerId::new(7);
+        let mut open = OpenContainers::default();
+        open.entries.insert(
+            player,
+            OpenContainer {
+                world: WorldId::new("minecraft:overworld").unwrap(),
+                pos: BlockPos::new(0, 64, 0),
+                totals: BTreeMap::new(),
+            },
+        );
+        assert!(open.forget(player));
+        assert!(open.entries.is_empty());
+        assert!(!open.forget(player), "a second quit finds nothing to drop");
     }
 }

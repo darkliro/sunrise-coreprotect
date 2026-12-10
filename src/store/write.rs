@@ -142,6 +142,16 @@ impl SqliteStore {
         self.checkpoint_interval
     }
 
+    /// Compact the file after a purge: truncate the write-ahead log, then `VACUUM`.
+    ///
+    /// `/co purge #optimize` asks the worker for this once its delete transaction has committed.
+    /// `VACUUM` rewrites the whole file, so it runs outside any transaction and only on demand.
+    pub fn optimize(&self) -> Result<(), StoreError> {
+        self.checkpoint()?;
+        self.conn.execute_batch("VACUUM;")?;
+        Ok(())
+    }
+
     fn load_interner(&self) -> Result<(), StoreError> {
         let mut next = 1u64;
         {
@@ -191,11 +201,10 @@ impl SqliteStore {
         if let Some(id) = self.interner.user(name) {
             return Ok(id);
         }
-        let id = self.interner.assign_user(name)?;
-        self.conn.execute(
-            "INSERT OR IGNORE INTO users (id, name) VALUES (?1, ?2)",
-            params![i64::from(id), name],
-        )?;
+        let id = self.insert_lookup("users", name, u32::MAX as i64, "user")?;
+        let id = u32::try_from(id).map_err(|_| StoreError::Corrupt("users.id"))?;
+        self.interner.insert_user(id, name.to_owned());
+        self.interner.set_user_next(u64::from(id) + 1);
         Ok(id)
     }
 
@@ -206,11 +215,10 @@ impl SqliteStore {
         if let Some(id) = self.interner.material(name) {
             return Ok(Some(id));
         }
-        let id = self.interner.assign_material(name)?;
-        self.conn.execute(
-            "INSERT OR IGNORE INTO materials (id, name) VALUES (?1, ?2)",
-            params![i64::from(id), name],
-        )?;
+        let id = self.insert_lookup("materials", name, u16::MAX as i64, "material")?;
+        let id = u16::try_from(id).map_err(|_| StoreError::Corrupt("materials.id"))?;
+        self.interner.insert_material(id, name.to_owned());
+        self.interner.set_material_next(u64::from(id) + 1);
         Ok(Some(id))
     }
 
@@ -218,12 +226,47 @@ impl SqliteStore {
         if let Some(id) = self.interner.world(name) {
             return Ok(id);
         }
-        let id = self.interner.assign_world(name)?;
-        self.conn.execute(
-            "INSERT OR IGNORE INTO worlds (id, name) VALUES (?1, ?2)",
-            params![i64::from(id), name],
-        )?;
+        let id = self.insert_lookup("worlds", name, u8::MAX as i64, "world")?;
+        let id = u8::try_from(id).map_err(|_| StoreError::Corrupt("worlds.id"))?;
+        self.interner.insert_world(id, name.to_owned());
+        self.interner.set_world_next(u64::from(id) + 1);
         Ok(id)
+    }
+
+    /// Insert `name` into a lookup table and return the id it holds. The in-memory interner is
+    /// updated by the caller only after this succeeds, so a failed write cannot leave a name
+    /// mapped to an id SQLite never stored.
+    fn insert_lookup(
+        &self,
+        table: &'static str,
+        name: &str,
+        max: i64,
+        kind: &'static str,
+    ) -> Result<i64, StoreError> {
+        let next: i64 = self.conn.query_row(
+            &format!("SELECT COALESCE(MAX(id), 0) + 1 FROM {table}"),
+            [],
+            |row| row.get(0),
+        )?;
+        if next > max {
+            return Err(StoreError::InternExhausted(kind));
+        }
+        self.conn.execute(
+            &format!("INSERT OR IGNORE INTO {table} (id, name) VALUES (?1, ?2)"),
+            params![next, name],
+        )?;
+        // `OR IGNORE` may have matched an existing name (for example a row written by a previous
+        // attempt that failed after the insert), so read back the id that actually won.
+        self.conn
+            .query_row(
+                &format!("SELECT id FROM {table} WHERE name = ?1"),
+                [name],
+                |row| row.get(0),
+            )
+            .map_err(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => StoreError::Corrupt("lookup name"),
+                error => StoreError::from(error),
+            })
     }
 
     fn resolve(&self, event: &LogEvent) -> Result<Resolved, StoreError> {
@@ -514,6 +557,7 @@ impl SqliteStore {
         values.push(Value::Integer(state.code()));
         values.extend(ids.iter().copied().map(Value::Integer));
         let placeholders = vec!["?"; ids.len()].join(", ");
+        let tx = self.conn.unchecked_transaction()?;
         let mut changed = 0;
         for table in [
             "block_logs",
@@ -524,8 +568,9 @@ impl SqliteStore {
             "session_logs",
         ] {
             let sql = format!("UPDATE {table} SET rolled_back = ? WHERE id IN ({placeholders})");
-            changed += self.conn.execute(&sql, params_from_iter(values.iter()))?;
+            changed += tx.execute(&sql, params_from_iter(values.iter()))?;
         }
+        tx.commit()?;
         Ok(changed)
     }
 
@@ -596,6 +641,31 @@ mod tests {
         let dir = temp_dir();
         let store = SqliteStore::open(dir.join("logs.db")).unwrap();
         assert_eq!(store.journal_mode().unwrap().to_ascii_lowercase(), "wal");
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn optimize_compacts_the_store_without_losing_rows() {
+        let dir = temp_dir();
+        let mut store = SqliteStore::open(dir.join("logs.db")).unwrap();
+        store
+            .insert_batch(&[block(
+                "Alice",
+                "minecraft:overworld",
+                Position::new(3, 64, 3),
+                "minecraft:air",
+                "minecraft:stone",
+            )])
+            .unwrap();
+        store.optimize().unwrap();
+        assert_eq!(
+            store
+                .block_at("minecraft:overworld", Position::new(3, 64, 3), 10, 0)
+                .unwrap()
+                .len(),
+            1
+        );
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }

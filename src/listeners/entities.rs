@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use sunrise_plugin_sdk::events::entity::{
     CreatureSpawnEvent, EntityChangeBlockEvent, EntityDamageByBlockEvent,
@@ -12,7 +13,7 @@ use sunrise_plugin_sdk::events::misc::{HangingBreakCause, HangingBreakEvent, Han
 use sunrise_plugin_sdk::prelude::*;
 
 use super::{
-    block_at, block_material, entity_snapshot, hex, location_position, player_at, player_name,
+    block_at, block_material, entity_snapshot, hex, location_position, log, player_at, player_name,
     position, toggles,
 };
 use crate::config::CoreProtectConfig;
@@ -20,11 +21,54 @@ use crate::pipeline::LogPipeline;
 use crate::types::{Action, BlockRecord, EntityRecord, ItemRecord, LogEvent, Position};
 
 /// Who caused a damage event, resolved at death time so the kill row names the actor.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Killer {
     Player(PlayerId),
     Entity(EntityId),
     Environment,
+}
+
+/// How long a damage record is kept while waiting for the matching death.
+const KILLER_TTL: Duration = Duration::from_secs(60);
+/// Sweep the damage map after this many inserts even when it stays small.
+const KILLER_SWEEP_EVERY: usize = 64;
+/// Sweep immediately when the map grows past this, so a busy fight cannot balloon it.
+const KILLER_MAX: usize = 1024;
+
+/// Damage attribution waiting for an entity to die.
+///
+/// A mob that takes damage and never dies would otherwise leave its entry behind forever, so
+/// entries expire after [`KILLER_TTL`] and the map is swept periodically and when it grows large.
+struct Killers {
+    entries: HashMap<EntityId, (Killer, Instant)>,
+    inserts: usize,
+}
+
+impl Killers {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            inserts: 0,
+        }
+    }
+
+    fn record(&mut self, id: EntityId, killer: Killer, now: Instant) {
+        self.entries.insert(id, (killer, now));
+        self.inserts += 1;
+        if self.entries.len() > KILLER_MAX || self.inserts >= KILLER_SWEEP_EVERY {
+            self.sweep(now);
+        }
+    }
+
+    fn take(&mut self, id: EntityId) -> Option<Killer> {
+        self.entries.remove(&id).map(|(killer, _)| killer)
+    }
+
+    fn sweep(&mut self, now: Instant) {
+        self.entries
+            .retain(|_, (_, seen)| now.saturating_duration_since(*seen) < KILLER_TTL);
+        self.inserts = 0;
+    }
 }
 
 pub(crate) fn register(
@@ -32,7 +76,7 @@ pub(crate) fn register(
     pipeline: Arc<LogPipeline>,
     config: Arc<RwLock<CoreProtectConfig>>,
 ) {
-    let killers: Arc<Mutex<HashMap<EntityId, Killer>>> = Arc::new(Mutex::new(HashMap::new()));
+    let killers: Arc<Mutex<Killers>> = Arc::new(Mutex::new(Killers::new()));
 
     {
         let pipeline = Arc::clone(&pipeline);
@@ -60,7 +104,7 @@ pub(crate) fn register(
                 );
                 record.old_mat = old;
                 record.new_mat = Some(event.to.material.to_string());
-                pipeline.log(LogEvent::Block(record));
+                log(server, &pipeline, LogEvent::Block(record));
             },
         );
     }
@@ -78,13 +122,15 @@ pub(crate) fn register(
                 }
                 let world = event.location.world.clone();
                 let snapshot = entity_snapshot(server, event.entity_id);
-                if toggles.exclude_tnt
-                    && snapshot
-                        .as_ref()
-                        .is_some_and(|(_, kind, _, _)| kind == "minecraft:tnt")
-                {
+                let kind = snapshot.as_ref().map(|(_, kind, _, _)| kind.as_str());
+                if toggles.exclude_tnt && kind == Some("minecraft:tnt") {
                     return;
                 }
+                let user = match kind {
+                    Some("minecraft:tnt") => "#tnt",
+                    Some("minecraft:creeper") => "#creeper",
+                    _ => "#explosion",
+                };
                 let mut positions = event.blocks.clone();
                 if positions.is_empty() {
                     let origin = location_position(&event.location);
@@ -93,13 +139,13 @@ pub(crate) fn register(
                 for pos in positions {
                     let old = block_at(server, &world, pos).map(|state| block_material(&state));
                     let mut record = BlockRecord::new(
-                        "#explosion",
+                        user,
                         world.to_string(),
                         position(pos),
                         Action::BlockExplosion,
                     );
                     record.old_mat = old;
-                    pipeline.log(LogEvent::Block(record));
+                    log(server, &pipeline, LogEvent::Block(record));
                 }
             },
         );
@@ -130,7 +176,7 @@ pub(crate) fn register(
                 record.entity_nbt = snapshot
                     .as_ref()
                     .and_then(|(_, _, _, data)| data.as_deref().map(hex));
-                pipeline.log(LogEvent::Entity(record));
+                log(server, &pipeline, LogEvent::Entity(record));
             },
         );
     }
@@ -149,7 +195,7 @@ pub(crate) fn register(
                     .map(Killer::Player)
                     .unwrap_or(Killer::Entity(event.damager_id));
                 if let Ok(mut killers) = killers.lock() {
-                    killers.insert(event.entity_id, killer);
+                    killers.record(event.entity_id, killer, Instant::now());
                 }
             },
         );
@@ -166,7 +212,7 @@ pub(crate) fn register(
                     return;
                 }
                 if let Ok(mut killers) = killers.lock() {
-                    killers.insert(event.entity_id, Killer::Environment);
+                    killers.record(event.entity_id, Killer::Environment, Instant::now());
                 }
             },
         );
@@ -186,7 +232,7 @@ pub(crate) fn register(
                 let killer = killers
                     .lock()
                     .ok()
-                    .and_then(|mut killers| killers.remove(&event.entity_id));
+                    .and_then(|mut killers| killers.take(event.entity_id));
                 let snapshot = entity_snapshot(server, event.entity_id);
                 let (world, pos, kind, data) = match snapshot {
                     Some((world, kind, pos, data)) => (world.to_string(), pos, kind, data),
@@ -200,7 +246,7 @@ pub(crate) fn register(
                 let user = killer_name(server, killer);
                 let mut record = EntityRecord::new(user, world, pos, Action::EntityKill, kind);
                 record.entity_nbt = data.as_deref().map(hex);
-                pipeline.log(LogEvent::Entity(record));
+                log(server, &pipeline, LogEvent::Entity(record));
             },
         );
     }
@@ -232,7 +278,7 @@ pub(crate) fn register(
                     event.item.material.to_string(),
                     i64::from(event.item.amount),
                 );
-                pipeline.log(LogEvent::Item(record));
+                log(server, &pipeline, LogEvent::Item(record));
             },
         );
     }
@@ -264,7 +310,7 @@ pub(crate) fn register(
                     item.material.to_string(),
                     -i64::from(item.amount),
                 );
-                pipeline.log(LogEvent::Item(record));
+                log(server, &pipeline, LogEvent::Item(record));
             },
         );
     }
@@ -291,7 +337,7 @@ pub(crate) fn register(
                 let mut record =
                     EntityRecord::new(user, world.to_string(), pos, Action::EntitySpawn, kind);
                 record.entity_nbt = data.as_deref().map(hex);
-                pipeline.log(LogEvent::Entity(record));
+                log(server, &pipeline, LogEvent::Entity(record));
             },
         );
     }
@@ -317,7 +363,7 @@ pub(crate) fn register(
                     Action::BlockPlace,
                 );
                 record.new_mat = entity_kind(server, event.entity);
-                pipeline.log(LogEvent::Block(record));
+                log(server, &pipeline, LogEvent::Block(record));
             },
         );
     }
@@ -349,7 +395,7 @@ pub(crate) fn register(
                     Action::BlockBreak,
                 );
                 record.old_mat = entity_kind(server, event.entity);
-                pipeline.log(LogEvent::Block(record));
+                log(server, &pipeline, LogEvent::Block(record));
             },
         );
     }
@@ -380,5 +426,46 @@ fn killer_name(server: &mut dyn ServerContext, killer: Option<Killer>) -> String
         }
         Some(Killer::Environment) => "#environment".to_owned(),
         None => "#entity".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_killer_attributions_are_swept_periodically() {
+        let mut killers = Killers::new();
+        let now = Instant::now();
+        let stale_at = now
+            .checked_sub(KILLER_TTL + Duration::from_secs(1))
+            .expect("the test clock is past the TTL");
+        killers.record(EntityId::new(1), Killer::Environment, stale_at);
+        for id in 0..KILLER_SWEEP_EVERY as u64 {
+            killers.record(EntityId::new(id + 2), Killer::Environment, now);
+        }
+        assert_eq!(
+            killers.entries.len(),
+            KILLER_SWEEP_EVERY,
+            "the stale entry is gone and the fresh ones stay"
+        );
+        assert!(killers.take(EntityId::new(1)).is_none());
+        assert_eq!(
+            killers.take(EntityId::new(2)),
+            Some(Killer::Environment),
+            "a death still reads its attribution"
+        );
+    }
+
+    #[test]
+    fn taking_a_killer_removes_it() {
+        let mut killers = Killers::new();
+        let now = Instant::now();
+        killers.record(EntityId::new(1), Killer::Entity(EntityId::new(2)), now);
+        assert_eq!(
+            killers.take(EntityId::new(1)),
+            Some(Killer::Entity(EntityId::new(2)))
+        );
+        assert!(killers.take(EntityId::new(1)).is_none());
     }
 }

@@ -10,15 +10,17 @@ use sunrise_plugin_sdk::events::player::{
 };
 use sunrise_plugin_sdk::prelude::*;
 
+use super::containers::OpenContainers;
 use super::{
-    block_at, block_material, entity_snapshot, player_name, player_place, position, toggles,
+    block_at, block_material, entity_snapshot, log, player_name, player_place, position, toggles,
 };
 use crate::config::CoreProtectConfig;
 use crate::inspect::{Click, DEFAULT_PAGE_SIZE, Face, Lookup, format_inspection, inspect_target};
 use crate::pipeline::LogPipeline;
 use crate::store::{BlockRow, ContainerRow};
 use crate::types::{
-    Action, BlockRecord, EntityRecord, ItemRecord, LogEvent, MessageRecord, SessionRecord, unix_now,
+    Action, BlockRecord, EntityRecord, ItemRecord, LogEvent, MessageRecord, Position,
+    SessionRecord, unix_now,
 };
 
 const QUERY_WAIT: Duration = Duration::from_millis(100);
@@ -28,6 +30,7 @@ pub(crate) fn register(
     pipeline: Arc<LogPipeline>,
     inspector: Arc<Mutex<crate::inspect::Inspector>>,
     config: Arc<RwLock<CoreProtectConfig>>,
+    open: Arc<Mutex<OpenContainers>>,
 ) {
     {
         let pipeline = Arc::clone(&pipeline);
@@ -37,25 +40,33 @@ pub(crate) fn register(
                 return;
             }
             let user = player_name(server, event.player);
-            pipeline.log(LogEvent::Session(SessionRecord::new(
-                user,
-                Action::SessionLogin,
-            )));
+            log(
+                server,
+                &pipeline,
+                LogEvent::Session(SessionRecord::new(user, Action::SessionLogin)),
+            );
         });
     }
 
     {
         let pipeline = Arc::clone(&pipeline);
         let config = Arc::clone(&config);
+        let open = Arc::clone(&open);
         ctx.subscribe::<PlayerQuitEvent>(EventPriority::Monitor, move |event, server| {
+            // Drop the open-container snapshot even when sessions are off, otherwise a player who
+            // quits with a container open leaks it for the life of the server.
+            if let Ok(mut open) = open.lock() {
+                open.forget(event.player);
+            }
             if !toggles(&config).player_sessions {
                 return;
             }
             let user = player_name(server, event.player);
-            pipeline.log(LogEvent::Session(SessionRecord::new(
-                user,
-                Action::SessionLogout,
-            )));
+            log(
+                server,
+                &pipeline,
+                LogEvent::Session(SessionRecord::new(user, Action::SessionLogout)),
+            );
         });
     }
 
@@ -75,7 +86,7 @@ pub(crate) fn register(
                 Action::Chat,
                 event.message.to_plain_text(),
             );
-            pipeline.log(LogEvent::Message(record));
+            log(server, &pipeline, LogEvent::Message(record));
         });
     }
 
@@ -90,7 +101,7 @@ pub(crate) fn register(
             let (world, pos) = player_place(server, event.player);
             let record =
                 EntityRecord::new(user, world, pos, Action::EntityKill, "minecraft:player");
-            pipeline.log(LogEvent::Entity(record));
+            log(server, &pipeline, LogEvent::Entity(record));
         });
     }
 
@@ -121,7 +132,7 @@ pub(crate) fn register(
                 let (world, pos) = player_place(server, event.player);
                 let record =
                     MessageRecord::new(user, world, pos, Action::Command, event.message.clone());
-                pipeline.log(LogEvent::Message(record));
+                log(server, &pipeline, LogEvent::Message(record));
             },
         );
     }
@@ -147,7 +158,7 @@ pub(crate) fn register(
                     event.item.material.to_string(),
                     -i64::from(event.item.amount),
                 );
-                pipeline.log(LogEvent::Item(record));
+                log(server, &pipeline, LogEvent::Item(record));
             },
         );
     }
@@ -164,7 +175,7 @@ pub(crate) fn register(
                 let user = player_name(server, event.player);
                 let mut record = BlockRecord::new(user, world.to_string(), pos, Action::Click);
                 record.new_mat = Some(kind);
-                pipeline.log(LogEvent::Block(record));
+                log(server, &pipeline, LogEvent::Block(record));
             },
         );
     }
@@ -204,17 +215,20 @@ fn handle_interact(
             .map(|config| config.lookup_rows)
             .unwrap_or(DEFAULT_PAGE_SIZE);
         let rows = match target.lookup {
-            Lookup::Block => pipeline
-                .block_at(&world, target.position, page_size, 0)
-                .ok()
-                .and_then(|received| received.recv_timeout(QUERY_WAIT).ok())
-                .and_then(|result| result.ok()),
-            Lookup::Container => pipeline
-                .containers_at(&world, target.position, page_size, 0)
-                .ok()
-                .and_then(|received| received.recv_timeout(QUERY_WAIT).ok())
-                .and_then(|result| result.ok())
-                .map(|rows| rows.into_iter().map(container_row).collect()),
+            Lookup::Block => query_blocks(pipeline, &world, target.position, page_size),
+            Lookup::Container => {
+                match query_containers(pipeline, &world, target.position, page_size) {
+                    Some(rows) if !rows.is_empty() => {
+                        Some(rows.into_iter().map(container_row).collect())
+                    }
+                    // A right click on a plain block has no container history. Show that block's
+                    // block history instead, falling back to the clicked block when the face
+                    // position is empty too.
+                    _ => query_blocks(pipeline, &world, target.position, page_size)
+                        .filter(|rows| !rows.is_empty())
+                        .or_else(|| query_blocks(pipeline, &world, position(clicked), page_size)),
+                }
+            }
         };
         send_inspection(server, player, rows, page_size);
         return;
@@ -224,7 +238,33 @@ fn handle_interact(
     let mut record = BlockRecord::new(user, world, position(clicked), Action::Click);
     record.old_mat = old;
     record.new_mat = record.old_mat.clone();
-    pipeline.log(LogEvent::Block(record));
+    log(server, pipeline, LogEvent::Block(record));
+}
+
+fn query_blocks(
+    pipeline: &LogPipeline,
+    world: &str,
+    pos: Position,
+    limit: u32,
+) -> Option<Vec<BlockRow>> {
+    pipeline
+        .block_at(world, pos, limit, 0)
+        .ok()
+        .and_then(|received| received.recv_timeout(QUERY_WAIT).ok())
+        .and_then(|result| result.ok())
+}
+
+fn query_containers(
+    pipeline: &LogPipeline,
+    world: &str,
+    pos: Position,
+    limit: u32,
+) -> Option<Vec<ContainerRow>> {
+    pipeline
+        .containers_at(world, pos, limit, 0)
+        .ok()
+        .and_then(|received| received.recv_timeout(QUERY_WAIT).ok())
+        .and_then(|result| result.ok())
 }
 
 fn face_of(face: BlockFace) -> Option<Face> {

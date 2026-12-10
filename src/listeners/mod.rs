@@ -12,10 +12,12 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use sunrise_plugin_sdk::prelude::*;
 
+use crate::blacklist::BlacklistEntry;
 use crate::config::{CoreProtectConfig, LoggingToggles};
 use crate::inspect::Inspector;
 use crate::pipeline::LogPipeline;
-use crate::types::Position;
+use crate::sdk_plugin::CoreProtectService;
+use crate::types::{Action, LogEvent, Position};
 
 /// Registers every listener family on `ctx`.
 pub fn register_listeners(
@@ -24,11 +26,81 @@ pub fn register_listeners(
     inspector: Arc<Mutex<Inspector>>,
     config: Arc<RwLock<CoreProtectConfig>>,
 ) -> SdkResult<()> {
+    let open = Arc::new(Mutex::new(containers::OpenContainers::default()));
     blocks::register(ctx, Arc::clone(&pipeline), Arc::clone(&config));
-    player::register(ctx, Arc::clone(&pipeline), inspector, Arc::clone(&config));
-    containers::register(ctx, Arc::clone(&pipeline), Arc::clone(&config));
+    player::register(
+        ctx,
+        Arc::clone(&pipeline),
+        inspector,
+        Arc::clone(&config),
+        Arc::clone(&open),
+    );
+    containers::register(ctx, Arc::clone(&pipeline), Arc::clone(&config), open);
     entities::register(ctx, pipeline, config);
     Ok(())
+}
+
+/// Push one event, unless the server's loaded `blacklist.txt` silences it.
+///
+/// Every listener funnels its records through here so a blacklisted player, pseudo-user,
+/// material or command is dropped before it reaches the queue. A host without the service (the
+/// listener tests) logs everything.
+pub(crate) fn log(server: &dyn ServerContext, pipeline: &LogPipeline, event: LogEvent) {
+    if blacklisted(server, &event) {
+        return;
+    }
+    pipeline.log(event);
+}
+
+fn blacklisted(server: &dyn ServerContext, event: &LogEvent) -> bool {
+    let Some(service) = server.services().get::<CoreProtectService>() else {
+        return false;
+    };
+    let (action, id, user, command) = match event {
+        LogEvent::Block(record) => (
+            record.action,
+            record
+                .new_mat
+                .as_deref()
+                .or(record.old_mat.as_deref())
+                .unwrap_or(""),
+            record.user.as_str(),
+            None,
+        ),
+        LogEvent::Container(record) => (
+            record.action,
+            record.material.as_str(),
+            record.user.as_str(),
+            None,
+        ),
+        LogEvent::Entity(record) => (
+            record.action,
+            record.entity_type.as_str(),
+            record.user.as_str(),
+            None,
+        ),
+        LogEvent::Message(record) => (
+            record.action,
+            "",
+            record.user.as_str(),
+            (record.action == Action::Command).then_some(record.message.as_str()),
+        ),
+        LogEvent::Item(record) => (
+            record.action,
+            record.material.as_str(),
+            record.user.as_str(),
+            None,
+        ),
+        LogEvent::Session(record) => (record.action, "", record.user.as_str(), None),
+        LogEvent::Username(record) => (Action::Username, "", record.new_name.as_str(), None),
+    };
+    service.is_blacklisted(&BlacklistEntry {
+        action,
+        id,
+        user,
+        command,
+        renamed: false,
+    })
 }
 
 /// The logging switches as they stand now; a poisoned lock falls back to the defaults.

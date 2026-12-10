@@ -11,7 +11,7 @@ use sunrise_plugin_sdk::events::player::{PlayerBucketEmptyEvent, PlayerBucketFil
 use sunrise_plugin_sdk::events::world::{PortalCreateEvent, PortalCreateReason};
 use sunrise_plugin_sdk::prelude::*;
 
-use super::{block_at, block_material, player_name, position, toggles};
+use super::{block_at, block_material, log, player_name, position, toggles};
 use crate::config::CoreProtectConfig;
 use crate::pipeline::LogPipeline;
 use crate::types::{Action, BlockRecord, ContainerRecord, LogEvent, MessageRecord};
@@ -39,7 +39,7 @@ pub(crate) fn register(
                     Action::BlockBreak,
                 );
                 record.old_mat = Some(block_material(&event.block));
-                pipeline.log(LogEvent::Block(record));
+                log(server, &pipeline, LogEvent::Block(record));
             },
         );
     }
@@ -63,7 +63,7 @@ pub(crate) fn register(
                 );
                 record.old_mat = Some(block_material(&event.replaced_state));
                 record.new_mat = Some(block_material(&event.block));
-                pipeline.log(LogEvent::Block(record));
+                log(server, &pipeline, LogEvent::Block(record));
             },
         );
     }
@@ -74,7 +74,7 @@ pub(crate) fn register(
         ctx.subscribe_cancellable::<BlockBurnEvent>(
             EventPriority::Monitor,
             true,
-            move |event, _server| {
+            move |event, server| {
                 if !toggles(&config).block_burn {
                     return;
                 }
@@ -85,7 +85,7 @@ pub(crate) fn register(
                     Action::BlockFire,
                 );
                 record.old_mat = Some(block_material(&event.block));
-                pipeline.log(LogEvent::Block(record));
+                log(server, &pipeline, LogEvent::Block(record));
             },
         );
     }
@@ -96,7 +96,7 @@ pub(crate) fn register(
         ctx.subscribe_cancellable::<BlockIgniteEvent>(
             EventPriority::Monitor,
             true,
-            move |event, _server| {
+            move |event, server| {
                 if !toggles(&config).block_ignite {
                     return;
                 }
@@ -112,7 +112,7 @@ pub(crate) fn register(
                     Action::BlockIgnite,
                 );
                 record.new_mat = Some(block_material(&event.block));
-                pipeline.log(LogEvent::Block(record));
+                log(server, &pipeline, LogEvent::Block(record));
             },
         );
     }
@@ -127,6 +127,7 @@ pub(crate) fn register(
                 if !toggles(&config).explosions {
                     return;
                 }
+                let user = explosion_user(&block_material(&event.block));
                 let mut positions = Vec::new();
                 for pos in &event.affected_blocks {
                     if !positions.contains(pos) {
@@ -140,13 +141,13 @@ pub(crate) fn register(
                     let old =
                         block_at(server, &event.world, pos).map(|state| block_material(&state));
                     let mut record = BlockRecord::new(
-                        "#explosion",
+                        user,
                         event.world.to_string(),
                         position(pos),
                         Action::BlockExplosion,
                     );
                     record.old_mat = old;
-                    pipeline.log(LogEvent::Block(record));
+                    log(server, &pipeline, LogEvent::Block(record));
                 }
             },
         );
@@ -158,7 +159,7 @@ pub(crate) fn register(
         ctx.subscribe_cancellable::<BlockGrowEvent>(
             EventPriority::Monitor,
             true,
-            move |event, _server| {
+            move |event, server| {
                 if !toggles(&config).tree_growth {
                     return;
                 }
@@ -170,7 +171,7 @@ pub(crate) fn register(
                 );
                 record.old_mat = Some(block_material(&event.old_state));
                 record.new_mat = Some(block_material(&event.new_state));
-                pipeline.log(LogEvent::Block(record));
+                log(server, &pipeline, LogEvent::Block(record));
             },
         );
     }
@@ -197,7 +198,7 @@ pub(crate) fn register(
                 );
                 record.old_mat = old;
                 record.new_mat = Some(material);
-                pipeline.log(LogEvent::Block(record));
+                log(server, &pipeline, LogEvent::Block(record));
             },
         );
     }
@@ -208,7 +209,7 @@ pub(crate) fn register(
         ctx.subscribe_cancellable::<BlockFadeEvent>(
             EventPriority::Monitor,
             true,
-            move |event, _server| {
+            move |event, server| {
                 if !toggles(&config).natural_break {
                     return;
                 }
@@ -220,7 +221,7 @@ pub(crate) fn register(
                 );
                 record.old_mat = Some(block_material(&event.old_state));
                 record.new_mat = Some(block_material(&event.new_state));
-                pipeline.log(LogEvent::Block(record));
+                log(server, &pipeline, LogEvent::Block(record));
             },
         );
     }
@@ -281,26 +282,27 @@ pub(crate) fn register(
                 if !flow_permitted(&toggles, &material) {
                     return;
                 }
+                let user = fluid_user(&material);
                 let mut from = BlockRecord::new(
-                    "#liquid",
+                    user,
                     event.world.to_string(),
                     position(event.from),
                     Action::BlockFluidFlow,
                 );
                 from.old_mat = Some(material.clone());
-                pipeline.log(LogEvent::Block(from));
+                log(server, &pipeline, LogEvent::Block(from));
 
                 let old =
                     block_at(server, &event.world, event.to).map(|state| block_material(&state));
                 let mut to = BlockRecord::new(
-                    "#liquid",
+                    user,
                     event.world.to_string(),
                     position(event.to),
                     Action::BlockFluidFlow,
                 );
                 to.old_mat = old;
                 to.new_mat = Some(material);
-                pipeline.log(LogEvent::Block(to));
+                log(server, &pipeline, LogEvent::Block(to));
             },
         );
     }
@@ -329,7 +331,7 @@ pub(crate) fn register(
                     Action::Sign,
                     message,
                 );
-                pipeline.log(LogEvent::Message(record));
+                log(server, &pipeline, LogEvent::Message(record));
             },
         );
     }
@@ -340,7 +342,7 @@ pub(crate) fn register(
         ctx.subscribe_cancellable::<LeavesDecayEvent>(
             EventPriority::Monitor,
             true,
-            move |event, _server| {
+            move |event, server| {
                 let toggles = toggles(&config);
                 if !(toggles.leaf_decay && toggles.natural_break) {
                     return;
@@ -352,7 +354,7 @@ pub(crate) fn register(
                     Action::BlockBreak,
                 );
                 record.old_mat = Some(block_material(&event.block));
-                pipeline.log(LogEvent::Block(record));
+                log(server, &pipeline, LogEvent::Block(record));
             },
         );
     }
@@ -363,7 +365,7 @@ pub(crate) fn register(
         ctx.subscribe_cancellable::<BlockDispenseEvent>(
             EventPriority::Monitor,
             true,
-            move |event, _server| {
+            move |event, server| {
                 if !toggles(&config).dispensers || event.item.amount == 0 {
                     return;
                 }
@@ -375,7 +377,7 @@ pub(crate) fn register(
                     event.item.material.to_string(),
                     -i64::from(event.item.amount),
                 );
-                pipeline.log(LogEvent::Container(record));
+                log(server, &pipeline, LogEvent::Container(record));
             },
         );
     }
@@ -400,7 +402,7 @@ pub(crate) fn register(
                 record.old_mat =
                     block_at(server, &event.world, target).map(|state| block_material(&state));
                 record.new_mat = Some(fluid_of(&event.bucket.material.to_string()));
-                pipeline.log(LogEvent::Block(record));
+                log(server, &pipeline, LogEvent::Block(record));
             },
         );
     }
@@ -424,7 +426,7 @@ pub(crate) fn register(
                 record.old_mat =
                     block_at(server, &event.world, event.block).map(|state| block_material(&state));
                 record.new_mat = Some(MaterialId::AIR.to_string());
-                pipeline.log(LogEvent::Block(record));
+                log(server, &pipeline, LogEvent::Block(record));
             },
         );
     }
@@ -454,7 +456,7 @@ pub(crate) fn register(
                     );
                     record.old_mat = old;
                     record.new_mat = Some(material.to_owned());
-                    pipeline.log(LogEvent::Block(record));
+                    log(server, &pipeline, LogEvent::Block(record));
                 }
             },
         );
@@ -498,7 +500,7 @@ fn log_piston(
         );
         record.old_mat = Some(block_material(&old));
         record.new_mat = new;
-        pipeline.log(LogEvent::Block(record));
+        log(server, pipeline, LogEvent::Block(record));
     }
 }
 
@@ -529,4 +531,39 @@ fn flow_permitted(toggles: &crate::config::LoggingToggles, material: &str) -> bo
         return toggles.water_flow;
     }
     false
+}
+
+/// The pseudo-user a block explosion is attributed to: TNT keeps its own name, everything else
+/// (beds, respawn anchors, ...) is a generic explosion.
+fn explosion_user(material: &str) -> &'static str {
+    if material.contains("tnt") {
+        "#tnt"
+    } else {
+        "#explosion"
+    }
+}
+
+/// The pseudo-user a fluid flow is attributed to.
+fn fluid_user(material: &str) -> &'static str {
+    if material.contains("lava") {
+        "#lava"
+    } else if material.contains("water") {
+        "#water"
+    } else {
+        "#liquid"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explosions_and_liquids_name_their_pseudo_user() {
+        assert_eq!(explosion_user("minecraft:tnt"), "#tnt");
+        assert_eq!(explosion_user("minecraft:respawn_anchor"), "#explosion");
+        assert_eq!(fluid_user("minecraft:lava"), "#lava");
+        assert_eq!(fluid_user("minecraft:water"), "#water");
+        assert_eq!(fluid_user("minecraft:milk"), "#liquid");
+    }
 }

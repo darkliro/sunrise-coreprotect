@@ -1,5 +1,6 @@
 //! The move log: copying applied rows into the mirrors, reading them back, and `/co undo`.
 
+use rusqlite::OptionalExtension;
 use rusqlite::params;
 use rusqlite::params_from_iter;
 use rusqlite::types::Value;
@@ -337,15 +338,32 @@ impl SqliteStore {
         Ok(out)
     }
 
-    /// Delete the mirror rows of `rollback_id` and clear `rolled_back` on the originals that
-    /// still carry it. Returns the mirror rows removed, all in one transaction.
+    /// Delete the mirror rows of `rollback_id` and clear `rolled_back` on the originals the move
+    /// still owns. Returns the mirror rows removed, all in one transaction.
     ///
     /// This is the other half of [`SqliteStore::apply_rollback`]: the mirror rows are collected
-    /// first, so exactly the source rows this move copied are cleared, and a row another move
-    /// flagged stays flagged. The move's `rollbacks` row goes too, which makes
-    /// [`SqliteStore::last_rollback`] skip it.
+    /// first, so exactly the source rows this move copied are cleared, and only while they still
+    /// carry the state this move wrote. A row a later move flagged or restored therefore keeps
+    /// that move's state, and its own undo remains the one that clears it. The move's `rollbacks`
+    /// row goes too, which makes [`SqliteStore::last_rollback`] skip it.
     pub fn finish_undo(&self, rollback_id: RecordId) -> Result<usize, StoreError> {
         let tx = self.conn.unchecked_transaction()?;
+        let direction: Option<String> = tx
+            .query_row(
+                "SELECT direction FROM rollbacks WHERE id = ?1",
+                params![rollback_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(direction) = direction else {
+            tx.commit()?;
+            return Ok(0);
+        };
+        let applied = if direction.eq_ignore_ascii_case("restore") {
+            RollbackState::Restored.code()
+        } else {
+            RollbackState::RolledBack.code()
+        };
         let mut removed = 0;
         for table in [
             Table::Block,
@@ -358,34 +376,19 @@ impl SqliteStore {
             let Some(spec) = mirror_spec(table) else {
                 continue;
             };
-            let originals: Vec<RecordId> = {
-                let sql = format!(
-                    "SELECT original_id FROM {} WHERE rollback_id = ?1",
-                    spec.mirror
-                );
-                let mut statement = tx.prepare(&sql)?;
-                let rows = statement.query_map(params![rollback_id], |row| row.get(0))?;
-                let mut out = Vec::new();
-                for row in rows {
-                    out.push(row?);
-                }
-                out
-            };
+            let sql = format!(
+                "UPDATE {source} SET rolled_back = 0 \
+                 WHERE rolled_back = ?2 \
+                   AND EXISTS (SELECT 1 FROM {mirror} m \
+                               WHERE m.original_id = {source}.id AND m.rollback_id = ?1)",
+                source = spec.source,
+                mirror = spec.mirror,
+            );
+            tx.execute(&sql, params![rollback_id, applied])?;
             removed += tx.execute(
                 &format!("DELETE FROM {} WHERE rollback_id = ?1", spec.mirror),
                 params![rollback_id],
             )?;
-            if originals.is_empty() {
-                continue;
-            }
-            let placeholders = vec!["?"; originals.len()].join(", ");
-            let sql = format!(
-                "UPDATE {} SET rolled_back = 0 WHERE id IN ({placeholders})",
-                spec.source
-            );
-            let mut values = Vec::with_capacity(originals.len());
-            values.extend(originals.iter().copied().map(Value::Integer));
-            tx.execute(&sql, params_from_iter(values.iter()))?;
         }
         tx.execute("DELETE FROM rollbacks WHERE id = ?1", params![rollback_id])?;
         tx.commit()?;
@@ -751,6 +754,42 @@ mod tests {
         assert_eq!(store.finish_undo(second).unwrap(), 1);
         assert_eq!(block_flags(&store), vec![false, false, false]);
         assert_eq!(store.last_rollback().unwrap(), None);
+    }
+
+    #[test]
+    fn finish_undo_does_not_clobber_a_later_moves_state() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let ids = three_blocks(&mut store);
+        let id = ids[0];
+
+        let first = store.begin_rollback("Alice", "rollback").unwrap();
+        store
+            .apply_rollback(first, Table::Block, &[id], true)
+            .unwrap();
+        let second = store.begin_rollback("Bob", "restore").unwrap();
+        store
+            .apply_rollback_state(second, Table::Block, &[id], RollbackState::Restored)
+            .unwrap();
+        assert_eq!(raw_flag(&store, id), RollbackState::Restored.code());
+
+        assert_eq!(store.finish_undo(first).unwrap(), 1);
+        assert_eq!(
+            raw_flag(&store, id),
+            RollbackState::Restored.code(),
+            "undoing move A leaves the state move B wrote"
+        );
+        assert_eq!(
+            store.rollback_rows(second).unwrap().blocks.len(),
+            1,
+            "move B's mirror is untouched"
+        );
+
+        assert_eq!(store.finish_undo(second).unwrap(), 1);
+        assert_eq!(
+            raw_flag(&store, id),
+            RollbackState::Live.code(),
+            "move B's own undo clears its flag"
+        );
     }
 
     #[test]
