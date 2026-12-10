@@ -214,7 +214,7 @@ dependencies = [
 
 [[package]]
 name = "sunrise-plugin-sdk"
-version = "3.5.0"
+version = "3.6.0"
 
 [[package]]
 name = "syn"

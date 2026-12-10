@@ -15,6 +15,7 @@
 //! hosts the engine lives in its own crate.
 
 pub mod blacklist;
+pub mod commands;
 pub mod config;
 pub mod inspect;
 pub mod intern;
@@ -22,6 +23,7 @@ pub mod permissions;
 pub mod pipeline;
 pub mod query;
 pub mod rollback;
+pub mod sdk_plugin;
 pub mod store;
 pub mod types;
 
@@ -47,6 +49,7 @@ pub use query::{
 pub use rollback::{
     ChunkBatch, Direction, PREVIEW_TTL, Preview, PreviewSessions, RollbackPlan, RollbackStep,
 };
+pub use sdk_plugin::{CoreProtectPlugin, CoreProtectService};
 pub use store::{
     BlockRow, ContainerRow, EntityRow, RollbackInfo, RollbackRows, SqliteStore, StoreError,
 };

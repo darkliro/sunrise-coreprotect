@@ -1,0 +1,1000 @@
+//! `sunrise-plugin-sdk` v3.6.0 host binding for the CoreProtect engine.
+//!
+//! [`CoreProtectPlugin`] owns the one [`LogPipeline`] a server runs and registers the `/co`
+//! command tree; [`CoreProtectService`] is the shared handle listeners and commands use. All
+//! blocking work (SQLite queries, world writes) happens on the caller's thread, never inside the
+//! logger's worker.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::time::Duration;
+
+use serde::Deserialize;
+use sunrise_plugin_sdk::actor::CommandActor;
+use sunrise_plugin_sdk::block_data::BlockEntityData;
+use sunrise_plugin_sdk::command::{ArgSpec, CommandSpec};
+use sunrise_plugin_sdk::config::ConfigStore;
+use sunrise_plugin_sdk::error::{SdkError, SdkResult};
+use sunrise_plugin_sdk::identity::WorldId as SdkWorldId;
+use sunrise_plugin_sdk::item::{ItemStack, MaterialId};
+use sunrise_plugin_sdk::manager::{Plugin, PluginContext};
+use sunrise_plugin_sdk::plugin::{ApiVersion, CommandResult, PluginMeta};
+use sunrise_plugin_sdk::server::ServerContext;
+use sunrise_plugin_sdk::spatial::{BlockPos, Location};
+use sunrise_plugin_sdk::world::BlockState;
+use sunrise_plugin_sdk::world_services::BoundingBox;
+
+use crate::blacklist::{Blacklist, BlacklistEntry};
+use crate::config::CoreProtectConfig;
+use crate::inspect::{Click, Face, Inspector, Lookup, action_label, format_row, inspect_target};
+use crate::pipeline::{LogPipeline, PipelineError, PipelineSnapshot, PushOutcome, StoreResult};
+use crate::query::{Filter, Order};
+use crate::rollback::{Direction, PREVIEW_TTL, RollbackPlan};
+use crate::store::{
+    BlockRow, ContainerRow, EntityRow, ItemRow, RollbackInfo, RollbackRows, RollbackState,
+    SqliteStore, StoreError,
+};
+use crate::types::{Action, LogEvent, Position, RecordId, Timestamp, unix_now};
+
+/// The plugin manifest name used by the SDK manager.
+pub const PLUGIN_NAME: &str = "sunrise-coreprotect";
+
+/// The config file the `[coreprotect]` section is read from.
+pub const CONFIG_PATH: &str = "suntps.toml";
+
+/// A `/co rollback` or `/co restore` waiting for `/co apply` or `/co cancel`.
+#[derive(Clone, Debug)]
+pub struct PendingRollback {
+    pub player: String,
+    pub direction: Direction,
+    pub created: Timestamp,
+    pub blocks: Vec<BlockRow>,
+    pub containers: Vec<ContainerRow>,
+    pub entities: Vec<EntityRow>,
+    pub items: Vec<ItemRow>,
+}
+
+impl PendingRollback {
+    pub fn total_rows(&self) -> usize {
+        self.blocks.len() + self.containers.len() + self.entities.len() + self.items.len()
+    }
+
+    fn is_expired(&self, now: Timestamp) -> bool {
+        now.saturating_sub(self.created) > PREVIEW_TTL
+    }
+}
+
+/// What one applied move touched, for the command's acknowledgement line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AppliedCounts {
+    pub blocks: usize,
+    pub containers: usize,
+    pub entities: usize,
+    pub items: usize,
+    pub chunks: usize,
+}
+
+impl AppliedCounts {
+    pub const fn total(self) -> usize {
+        self.blocks + self.containers + self.entities + self.items
+    }
+}
+
+/// The shared engine handle: one pipeline, the inspector toggles and the previews.
+pub struct CoreProtectService {
+    data_dir: PathBuf,
+    database: PathBuf,
+    config: RwLock<CoreProtectConfig>,
+    pipeline: Mutex<Option<LogPipeline>>,
+    inspector: Mutex<Inspector>,
+    previews: Mutex<HashMap<String, PendingRollback>>,
+    pages: Mutex<HashMap<String, Vec<String>>>,
+    blacklist: RwLock<Blacklist>,
+    network_debug: AtomicBool,
+    started: Timestamp,
+}
+
+impl CoreProtectService {
+    /// Open `<data_dir>/coreprotect.db` in WAL mode and start its worker.
+    pub fn open(data_dir: impl AsRef<Path>, config: CoreProtectConfig) -> Result<Self, String> {
+        let data_dir = data_dir.as_ref().to_path_buf();
+        std::fs::create_dir_all(&data_dir)
+            .map_err(|error| format!("create {}: {error}", data_dir.display()))?;
+        let database = data_dir.join("coreprotect.db");
+        let store = SqliteStore::open(&database).map_err(|error| error.to_string())?;
+        let pipeline = LogPipeline::start(store, config.pipeline_config());
+        Ok(Self::build(data_dir, database, config, pipeline))
+    }
+
+    /// An in-memory engine for tests; nothing survives the process.
+    pub fn open_in_memory(config: CoreProtectConfig) -> Result<Self, String> {
+        let store = SqliteStore::open_in_memory().map_err(|error| error.to_string())?;
+        let pipeline = LogPipeline::start(store, config.pipeline_config());
+        Ok(Self::build(
+            PathBuf::from("coreprotect-test"),
+            PathBuf::from(":memory:"),
+            config,
+            pipeline,
+        ))
+    }
+
+    fn build(
+        data_dir: PathBuf,
+        database: PathBuf,
+        config: CoreProtectConfig,
+        pipeline: LogPipeline,
+    ) -> Self {
+        Self {
+            data_dir,
+            database,
+            config: RwLock::new(config),
+            pipeline: Mutex::new(Some(pipeline)),
+            inspector: Mutex::new(Inspector::new()),
+            previews: Mutex::new(HashMap::new()),
+            pages: Mutex::new(HashMap::new()),
+            blacklist: RwLock::new(Blacklist::default()),
+            network_debug: AtomicBool::new(false),
+            started: unix_now(),
+        }
+    }
+
+    fn guard<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+        lock.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn database(&self) -> &Path {
+        &self.database
+    }
+
+    pub fn started(&self) -> Timestamp {
+        self.started
+    }
+
+    pub fn config(&self) -> CoreProtectConfig {
+        self.config
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn network_debug(&self) -> bool {
+        self.network_debug.load(Ordering::Relaxed)
+    }
+
+    pub fn set_network_debug(&self, enabled: bool) {
+        self.network_debug.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Push one event into the logger's bounded queue.
+    pub fn log(&self, event: LogEvent) -> PushOutcome {
+        let guard = Self::guard(&self.pipeline);
+        match guard.as_ref() {
+            Some(pipeline) => pipeline.log(event),
+            None => PushOutcome::Closed,
+        }
+    }
+
+    pub fn is_blacklisted(&self, entry: &BlacklistEntry<'_>) -> bool {
+        self.blacklist
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .blocks(entry)
+    }
+
+    pub fn stats(&self) -> PipelineSnapshot {
+        let guard = Self::guard(&self.pipeline);
+        match guard.as_ref() {
+            Some(pipeline) => pipeline.stats(),
+            None => PipelineSnapshot::default(),
+        }
+    }
+
+    pub fn paused(&self) -> bool {
+        let guard = Self::guard(&self.pipeline);
+        guard.as_ref().is_some_and(|pipeline| pipeline.paused())
+    }
+
+    fn with_pipeline<T>(
+        &self,
+        send: impl FnOnce(&LogPipeline) -> Result<Receiver<StoreResult<T>>, PipelineError>,
+    ) -> Result<T, StoreError> {
+        let guard = Self::guard(&self.pipeline);
+        let pipeline = guard
+            .as_ref()
+            .ok_or_else(|| StoreError::Busy("the log pipeline is not running".to_owned()))?;
+        let receiver = send(pipeline).map_err(|error| StoreError::Busy(error.to_string()))?;
+        match receiver.recv_timeout(Duration::from_secs(5)) {
+            Ok(result) => result,
+            Err(_) => Err(StoreError::Busy(
+                "the log worker did not answer within 5s".to_owned(),
+            )),
+        }
+    }
+
+    pub fn block_at(
+        &self,
+        world: &str,
+        pos: Position,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<BlockRow>, StoreError> {
+        self.with_pipeline(|pipeline| pipeline.block_at(world, pos, limit, offset))
+    }
+
+    pub fn blocks(
+        &self,
+        world: &str,
+        filter: Filter,
+        order: Order,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<BlockRow>, StoreError> {
+        self.with_pipeline(|pipeline| pipeline.blocks(world, filter, order, limit, offset))
+    }
+
+    pub fn containers(
+        &self,
+        world: &str,
+        filter: Filter,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<ContainerRow>, StoreError> {
+        self.with_pipeline(|pipeline| pipeline.containers(world, filter, limit, offset))
+    }
+
+    pub fn containers_at(
+        &self,
+        world: &str,
+        pos: Position,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<ContainerRow>, StoreError> {
+        self.with_pipeline(|pipeline| pipeline.containers_at(world, pos, limit, offset))
+    }
+
+    pub fn entities(
+        &self,
+        world: &str,
+        filter: Filter,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<EntityRow>, StoreError> {
+        self.with_pipeline(|pipeline| pipeline.entities(world, filter, limit, offset))
+    }
+
+    pub fn items(
+        &self,
+        world: &str,
+        filter: Filter,
+        order: Order,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<ItemRow>, StoreError> {
+        self.with_pipeline(|pipeline| pipeline.items(world, filter, order, limit, offset))
+    }
+
+    pub fn messages(
+        &self,
+        world: &str,
+        filter: Filter,
+        order: Order,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<crate::store::MessageRow>, StoreError> {
+        self.with_pipeline(|pipeline| pipeline.messages(world, filter, order, limit, offset))
+    }
+
+    pub fn sessions(
+        &self,
+        filter: Filter,
+        order: Order,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<crate::store::SessionRow>, StoreError> {
+        self.with_pipeline(|pipeline| pipeline.sessions(filter, order, limit, offset))
+    }
+
+    pub fn usernames(
+        &self,
+        filter: Filter,
+        order: Order,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<crate::store::UsernameRow>, StoreError> {
+        self.with_pipeline(|pipeline| pipeline.usernames(filter, order, limit, offset))
+    }
+
+    pub fn count(&self, world: &str, filter: Filter) -> Result<i64, StoreError> {
+        self.with_pipeline(|pipeline| pipeline.count(world, filter))
+    }
+
+    pub fn summary(&self, world: &str, filter: Filter) -> Result<Vec<(String, i64)>, StoreError> {
+        self.with_pipeline(|pipeline| pipeline.summary(world, filter))
+    }
+
+    pub fn purge_before(&self, before: Timestamp) -> Result<usize, StoreError> {
+        self.with_pipeline(|pipeline| pipeline.purge_before(before))
+    }
+
+    /// Pause (`false`) or resume (`true`) new log writes.
+    pub fn set_paused(&self, paused: bool) -> bool {
+        let guard = Self::guard(&self.pipeline);
+        match guard.as_ref() {
+            Some(pipeline) => {
+                if paused {
+                    pipeline.pause();
+                } else {
+                    pipeline.resume();
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Commit everything buffered so far.
+    pub fn flush(&self) -> Result<(), String> {
+        let guard = Self::guard(&self.pipeline);
+        let pipeline = guard
+            .as_ref()
+            .ok_or_else(|| "the log pipeline is not running".to_owned())?;
+        let config = self.config();
+        pipeline
+            .flush(Duration::from_secs(config.batch_ms.max(1) / 1000 + 5))
+            .map_err(|error| error.to_string())
+    }
+
+    /// Flush, stop the worker and drop every per-player preview or inspector toggle.
+    pub fn shutdown(&self) {
+        let pipeline = Self::guard(&self.pipeline).take();
+        if let Some(pipeline) = pipeline {
+            let _ = pipeline.shutdown();
+        }
+        Self::guard(&self.inspector).clear();
+        Self::guard(&self.previews).clear();
+        Self::guard(&self.pages).clear();
+    }
+
+    // -- inspector ---------------------------------------------------------
+
+    /// Toggle `/co i` for `player`, returning whether it is now on.
+    pub fn toggle_inspector(&self, player: &str) -> bool {
+        Self::guard(&self.inspector).toggle(player)
+    }
+
+    pub fn inspector_enabled(&self, player: &str) -> bool {
+        Self::guard(&self.inspector).is_inspecting(player)
+    }
+
+    /// Format one inspector click at `pos` in `world`.
+    pub fn inspect_click(
+        &self,
+        world: &str,
+        pos: Position,
+        click: Click,
+        face: Face,
+        limit: u32,
+    ) -> Result<Vec<String>, StoreError> {
+        let now = unix_now();
+        let target = inspect_target(pos, click, face);
+        match target.lookup {
+            Lookup::Block => {
+                let rows = self.block_at(world, target.position, limit.max(1), 0)?;
+                Ok(rows.iter().map(|row| format_row(row, now)).collect())
+            }
+            Lookup::Container => {
+                let rows = self.containers_at(world, target.position, limit.max(1), 0)?;
+                Ok(rows
+                    .iter()
+                    .map(|row| {
+                        format!(
+                            "[{}] {} {} {} x{}",
+                            crate::inspect::humanize_age(now, row.timestamp),
+                            row.user,
+                            action_label(row.action),
+                            row.material,
+                            row.amount.abs()
+                        )
+                    })
+                    .collect())
+            }
+        }
+    }
+
+    // -- previews ----------------------------------------------------------
+
+    fn player_key(player: &str) -> String {
+        player.trim().to_ascii_lowercase()
+    }
+
+    /// Open or replace `player`'s pending preview, pruning expired ones first.
+    pub fn set_preview(&self, pending: PendingRollback) {
+        let now = unix_now();
+        let mut previews = Self::guard(&self.previews);
+        previews.retain(|_, preview| !preview.is_expired(now));
+        previews.insert(Self::player_key(&pending.player), pending);
+    }
+
+    pub fn preview_count(&self) -> usize {
+        let now = unix_now();
+        Self::guard(&self.previews)
+            .values()
+            .filter(|preview| !preview.is_expired(now))
+            .count()
+    }
+
+    /// Take `player`'s preview, refusing an expired one.
+    pub fn take_preview(&self, player: &str) -> Option<PendingRollback> {
+        let now = unix_now();
+        let mut previews = Self::guard(&self.previews);
+        let pending = previews.remove(&Self::player_key(player))?;
+        if pending.is_expired(now) {
+            None
+        } else {
+            Some(pending)
+        }
+    }
+
+    pub fn cancel_preview(&self, player: &str) -> bool {
+        Self::guard(&self.previews)
+            .remove(&Self::player_key(player))
+            .is_some()
+    }
+
+    pub fn preview_summary(&self, player: &str) -> Option<(usize, i64)> {
+        let previews = Self::guard(&self.previews);
+        previews.get(&Self::player_key(player)).map(|pending| {
+            (
+                pending.total_rows(),
+                PREVIEW_TTL - (unix_now() - pending.created),
+            )
+        })
+    }
+
+    // -- lookup pages ------------------------------------------------------
+
+    pub fn remember_page(&self, player: &str, lines: Vec<String>) {
+        Self::guard(&self.pages).insert(Self::player_key(player), lines);
+    }
+
+    pub fn page(&self, player: &str, page: u32, rows: u32) -> Option<(u32, u32, Vec<String>)> {
+        let pages = Self::guard(&self.pages);
+        let lines = pages.get(&Self::player_key(player))?;
+        let row_count = rows.max(1) as usize;
+        let total_pages = lines.len().div_ceil(row_count).max(1) as u32;
+        let page = page.max(1).min(total_pages);
+        let start = (page as usize - 1) * row_count;
+        let end = (start + row_count).min(lines.len());
+        Some((
+            page,
+            total_pages,
+            lines.get(start..end).unwrap_or(&[]).to_vec(),
+        ))
+    }
+
+    // -- rollback / restore / undo ----------------------------------------
+
+    /// Apply `rows` to the live world and mirror/flag them under one rollback id.
+    pub fn apply_move(
+        &self,
+        server: &mut dyn ServerContext,
+        user: &str,
+        direction: Direction,
+        blocks: &[BlockRow],
+        containers: &[ContainerRow],
+        entities: &[EntityRow],
+        items: &[ItemRow],
+    ) -> Result<(RecordId, AppliedCounts), String> {
+        let label = match direction {
+            Direction::Rollback => "rollback",
+            Direction::Restore => "restore",
+        };
+        let rollback_id = self
+            .with_pipeline(|pipeline| pipeline.begin_rollback(user.to_owned(), label.to_owned()))
+            .map_err(|error| error.to_string())?;
+        let counts = self.apply_world(server, direction, blocks, containers, entities, items);
+        let state = match direction {
+            Direction::Rollback => RollbackState::RolledBack,
+            Direction::Restore => RollbackState::Restored,
+        };
+        self.flag(
+            rollback_id,
+            crate::types::Table::Block,
+            blocks.iter().map(|row| row.id),
+            state,
+        )?;
+        self.flag(
+            rollback_id,
+            crate::types::Table::Container,
+            containers.iter().map(|row| row.id),
+            state,
+        )?;
+        self.flag(
+            rollback_id,
+            crate::types::Table::Entity,
+            entities.iter().map(|row| row.id),
+            state,
+        )?;
+        self.flag(
+            rollback_id,
+            crate::types::Table::Item,
+            items.iter().map(|row| row.id),
+            state,
+        )?;
+        Ok((rollback_id, counts))
+    }
+
+    fn flag(
+        &self,
+        rollback_id: RecordId,
+        table: crate::types::Table,
+        ids: impl Iterator<Item = RecordId>,
+        state: RollbackState,
+    ) -> Result<(), String> {
+        let ids: Vec<RecordId> = ids.collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.with_pipeline(|pipeline| {
+            pipeline.apply_rollback_state(rollback_id, table, ids, state)
+        })
+        .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    /// The newest move a moderator can still undo.
+    pub fn last_rollback(&self) -> Result<Option<RollbackInfo>, String> {
+        self.with_pipeline(|pipeline| pipeline.last_rollback())
+            .map_err(|error| error.to_string())
+    }
+
+    /// Undo the newest move, returning what it touched.
+    pub fn undo_last(
+        &self,
+        server: &mut dyn ServerContext,
+    ) -> Result<Option<(RollbackInfo, AppliedCounts)>, String> {
+        let Some(info) = self.last_rollback()? else {
+            return Ok(None);
+        };
+        let rows: RollbackRows = self
+            .with_pipeline(|pipeline| pipeline.rollback_rows(info.id))
+            .map_err(|error| error.to_string())?;
+        let direction = if info.direction.eq_ignore_ascii_case("restore") {
+            Direction::Rollback
+        } else {
+            Direction::Restore
+        };
+        let counts = self.apply_world(
+            server,
+            direction,
+            &rows.blocks,
+            &rows.containers,
+            &rows.entities,
+            &rows.items,
+        );
+        self.with_pipeline(|pipeline| pipeline.finish_undo(info.id))
+            .map_err(|error| error.to_string())?;
+        Ok(Some((info, counts)))
+    }
+
+    /// Write each row's pre- or post-action state into the live world.
+    fn apply_world(
+        &self,
+        server: &mut dyn ServerContext,
+        direction: Direction,
+        blocks: &[BlockRow],
+        containers: &[ContainerRow],
+        entities: &[EntityRow],
+        items: &[ItemRow],
+    ) -> AppliedCounts {
+        let block_count = apply_blocks(server, direction, blocks);
+        AppliedCounts {
+            blocks: block_count,
+            chunks: chunks(blocks),
+            containers: apply_containers(server, direction, containers),
+            entities: if self.config().rollback_entities {
+                apply_entities(server, direction, entities)
+            } else {
+                0
+            },
+            items: apply_items(server, direction, items),
+        }
+    }
+}
+
+fn chunks(rows: &[BlockRow]) -> usize {
+    let mut chunks: Vec<(String, (i32, i32))> = Vec::new();
+    for row in rows {
+        let key = (row.world.clone(), row.pos.chunk());
+        if !chunks.contains(&key) {
+            chunks.push(key);
+        }
+    }
+    chunks.len()
+}
+
+fn world_id(name: &str) -> Option<SdkWorldId> {
+    SdkWorldId::new(name).ok()
+}
+
+fn apply_blocks(server: &mut dyn ServerContext, direction: Direction, rows: &[BlockRow]) -> usize {
+    let mut applied = 0;
+    let mut by_world: Vec<(String, Vec<BlockRow>)> = Vec::new();
+    for row in rows {
+        match by_world.iter_mut().find(|(world, _)| world == &row.world) {
+            Some((_, group)) => group.push(row.clone()),
+            None => by_world.push((row.world.clone(), vec![row.clone()])),
+        }
+    }
+    for (world, group) in by_world {
+        let Some(world_id) = world_id(&world) else {
+            continue;
+        };
+        let mut plan = RollbackPlan::from_rows(&group, direction);
+        let steps = plan.take(plan.total_steps());
+        server.with_world(&world_id, &mut |world| {
+            for step in &steps {
+                let state = match step.target.as_deref() {
+                    Some(material) => match MaterialId::parse(material) {
+                        Ok(material) => BlockState::new(material),
+                        Err(_) => continue,
+                    },
+                    None => BlockState::air(),
+                };
+                let pos = BlockPos::new(step.pos.x, step.pos.y, step.pos.z);
+                if world.set_block(pos, state).is_ok() {
+                    applied += 1;
+                }
+            }
+        });
+    }
+    applied
+}
+
+fn apply_containers(
+    server: &mut dyn ServerContext,
+    direction: Direction,
+    rows: &[ContainerRow],
+) -> usize {
+    let mut applied = 0;
+    for row in rows {
+        let Some(world_id) = world_id(&row.world) else {
+            continue;
+        };
+        let Ok(material) = MaterialId::parse(&row.material) else {
+            continue;
+        };
+        let amount = u32::try_from(row.amount.unsigned_abs()).unwrap_or(u32::MAX);
+        let adding = match (direction, row.action) {
+            (Direction::Rollback, Action::ContainerAdd) => false,
+            (Direction::Rollback, _) => true,
+            (Direction::Restore, Action::ContainerAdd) => true,
+            (Direction::Restore, _) => false,
+        };
+        let pos = BlockPos::new(row.pos.x, row.pos.y, row.pos.z);
+        let mut ok = false;
+        server.with_world(&world_id, &mut |world| {
+            ok = world.with_container(pos, &mut |inventory| {
+                if adding {
+                    if let Ok(stack) =
+                        ItemStack::new(material.clone(), u8::try_from(amount).unwrap_or(u8::MAX))
+                    {
+                        let _ = inventory.add_item(stack, 64);
+                    }
+                } else {
+                    inventory.remove_item(&material, amount);
+                }
+                applied += 1;
+            });
+        });
+        let _ = ok;
+    }
+    applied
+}
+
+fn apply_entities(
+    server: &mut dyn ServerContext,
+    direction: Direction,
+    rows: &[EntityRow],
+) -> usize {
+    let mut applied = 0;
+    for row in rows {
+        let Some(world_id) = world_id(&row.world) else {
+            continue;
+        };
+        let location = Location::at(
+            world_id.clone(),
+            row.pos.x as f64 + 0.5,
+            row.pos.y as f64,
+            row.pos.z as f64 + 0.5,
+        );
+        let spawn = match (direction, row.action) {
+            (Direction::Rollback, Action::EntityKill) => true,
+            (Direction::Rollback, _) => false,
+            (Direction::Restore, Action::EntityKill) => false,
+            (Direction::Restore, _) => true,
+        };
+        server.with_world(&world_id, &mut |world| {
+            if spawn {
+                let data = row.entity_nbt.as_ref().map(|nbt| nbt.as_bytes().to_vec());
+                if world
+                    .spawn_entity_with_data(&row.entity_type, location.clone(), data)
+                    .is_ok()
+                {
+                    applied += 1;
+                }
+            } else {
+                let bounds = BoundingBox::new(
+                    BlockPos::new(row.pos.x - 1, row.pos.y - 1, row.pos.z - 1),
+                    BlockPos::new(row.pos.x + 1, row.pos.y + 1, row.pos.z + 1),
+                );
+                let target = sunrise_plugin_sdk::pdc::NamespacedKey::parse(&row.entity_type).ok();
+                let ids: Vec<_> = world
+                    .entities_in_box(&bounds)
+                    .into_iter()
+                    .filter(|entity| target.as_ref().is_none_or(|kind| entity.kind == *kind))
+                    .map(|entity| entity.id)
+                    .collect();
+                for id in ids {
+                    if world.remove_entity(sunrise_plugin_sdk::entity::EntityId::new(id)) {
+                        applied += 1;
+                    }
+                }
+            }
+        });
+    }
+    applied
+}
+
+fn apply_items(server: &mut dyn ServerContext, direction: Direction, rows: &[ItemRow]) -> usize {
+    let mut applied = 0;
+    for row in rows {
+        let Some(world_id) = world_id(&row.world) else {
+            continue;
+        };
+        let pos = BlockPos::new(row.pos.x, row.pos.y, row.pos.z);
+        let location = Location::at(
+            world_id.clone(),
+            row.pos.x as f64 + 0.5,
+            row.pos.y as f64 + 1.0,
+            row.pos.z as f64 + 0.5,
+        );
+        let drop = match (direction, row.action) {
+            (Direction::Rollback, Action::ItemAdd) => false,
+            (Direction::Rollback, _) => true,
+            (Direction::Restore, Action::ItemAdd) => true,
+            (Direction::Restore, _) => false,
+        };
+        server.with_world(&world_id, &mut |world| {
+            if drop {
+                let Ok(material) = MaterialId::parse(&row.material) else {
+                    return;
+                };
+                let amount = u8::try_from(row.amount.unsigned_abs()).unwrap_or(u8::MAX);
+                if let Ok(stack) = ItemStack::new(material, amount)
+                    && world.drop_item(location.clone(), stack).is_ok()
+                {
+                    applied += 1;
+                }
+            } else {
+                let bounds = BoundingBox::new(
+                    BlockPos::new(pos.x - 2, pos.y - 2, pos.z - 2),
+                    BlockPos::new(pos.x + 2, pos.y + 2, pos.z + 2),
+                );
+                let ids: Vec<_> = world
+                    .entities_in_box(&bounds)
+                    .into_iter()
+                    .filter(|entity| entity.kind.key() == "item")
+                    .map(|entity| entity.id)
+                    .collect();
+                for id in ids {
+                    if world.remove_entity(sunrise_plugin_sdk::entity::EntityId::new(id)) {
+                        applied += 1;
+                    }
+                }
+            }
+        });
+    }
+    applied
+}
+
+/// Load `[coreprotect]` from `store`, falling back to defaults when absent.
+pub fn load_config(store: &dyn ConfigStore) -> CoreProtectConfig {
+    let raw = match store.load_raw(CONFIG_PATH) {
+        Ok(Some(raw)) => raw,
+        _ => return CoreProtectConfig::default(),
+    };
+    #[derive(Deserialize)]
+    struct Root {
+        coreprotect: Option<CoreProtectConfig>,
+    }
+    match toml::from_str::<Root>(&raw) {
+        Ok(root) => root.coreprotect.unwrap_or_default(),
+        Err(_) => CoreProtectConfig::default(),
+    }
+}
+
+/// The plugin descriptor: one service, one `/co` tree.
+pub struct CoreProtectPlugin {
+    meta: PluginMeta,
+    service: Option<Arc<CoreProtectService>>,
+}
+
+impl CoreProtectPlugin {
+    pub fn new() -> Self {
+        let mut meta = PluginMeta::new(PLUGIN_NAME, env!("CARGO_PKG_VERSION"))
+            .with_api_version(ApiVersion::new(3, 6));
+        meta.soft_depends = vec!["sunrise-worldedit".to_owned()];
+        Self {
+            meta,
+            service: None,
+        }
+    }
+
+    pub fn service(&self) -> Option<Arc<CoreProtectService>> {
+        self.service.as_ref().map(Arc::clone)
+    }
+}
+
+impl Default for CoreProtectPlugin {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Plugin for CoreProtectPlugin {
+    fn meta(&self) -> &PluginMeta {
+        &self.meta
+    }
+
+    fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        let config = load_config(ctx.config());
+        config
+            .check()
+            .map_err(|error| SdkError::ConfigError(error.to_owned()))?;
+        let service = Arc::new(
+            CoreProtectService::open(ctx.data_dir(), config).map_err(SdkError::PluginError)?,
+        );
+        ctx.register_service(Arc::clone(&service))?;
+        crate::commands::register(ctx, Arc::clone(&service))?;
+        self.service = Some(service);
+        Ok(())
+    }
+
+    fn on_disable(&mut self, _ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        if let Some(service) = self.service.take() {
+            service.shutdown();
+        }
+        Ok(())
+    }
+}
+
+/// Reload `[coreprotect]` and the blacklist without reopening the database.
+pub fn reload_config(
+    store: &dyn ConfigStore,
+    service: &CoreProtectService,
+) -> Result<CoreProtectConfig, String> {
+    let config = load_config(store);
+    config.check()?;
+    let blacklist = match config.blacklist.as_deref() {
+        Some(path) => {
+            let path = service.data_dir().join(path);
+            match std::fs::read_to_string(&path) {
+                Ok(text) => Blacklist::parse(&text).0,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Blacklist::default(),
+                Err(error) => return Err(format!("read {}: {error}", path.display())),
+            }
+        }
+        None => Blacklist::default(),
+    };
+    *service
+        .config
+        .write()
+        .unwrap_or_else(PoisonError::into_inner) = config.clone();
+    *service
+        .blacklist
+        .write()
+        .unwrap_or_else(PoisonError::into_inner) = blacklist;
+    Ok(config)
+}
+
+/// Commands hand their world and actor to this helper so every path agrees on both.
+pub fn actor_world(actor: &CommandActor, server: &dyn ServerContext, filter: &Filter) -> String {
+    if let Some(world) = &filter.world {
+        return world.clone();
+    }
+    if let Some(location) = actor.location() {
+        return location.world.as_str().to_owned();
+    }
+    server
+        .world_ids()
+        .first()
+        .map(|world| world.as_str().to_owned())
+        .unwrap_or_else(|| "minecraft:overworld".to_owned())
+}
+
+/// `/co` root command spec.
+pub fn command_spec() -> CommandSpec {
+    CommandSpec::new("co")
+        .alias("coreprotect")
+        .alias("core")
+        .description("CoreProtect block logging, inspection and rollback")
+        .usage("/co <help|inspect|lookup|rollback|restore|undo|apply|cancel|purge|near|status|reload|consumer|teleport|page|network-debug> [args...]")
+        .arg(ArgSpec::optional("arguments").with_type(
+            sunrise_plugin_sdk::brigadier::ArgumentType::GreedyString,
+        ))
+}
+
+/// Handler body the plugin registers; kept here so the command module only owns routing.
+pub fn command_handler(
+    service: Arc<CoreProtectService>,
+) -> Box<
+    dyn Fn(
+            &sunrise_plugin_sdk::command::CommandContext<'_>,
+            &mut dyn ServerContext,
+            &mut dyn sunrise_plugin_sdk::actor::MessageSink,
+        ) -> CommandResult
+        + Send
+        + Sync,
+> {
+    Box::new(move |context, server, sink| {
+        crate::commands::dispatch(&service, context, server, sink)
+    })
+}
+
+// `BlockEntityData` is part of the v3.6.0 seam the listeners persist; reference it so the import
+// stays honest if future rollback paths need it.
+const _: Option<fn(&BlockEntityData, &mut sunrise_plugin_sdk::pdc::PersistentDataContainer)> =
+    Some(BlockEntityData::encode_into);
+
+/// Build a block-entity payload from a decoded snapshot, for listeners that restore containers.
+pub fn block_entity_payload(
+    data: &BlockEntityData,
+) -> sunrise_plugin_sdk::pdc::PersistentDataContainer {
+    let mut pdc = sunrise_plugin_sdk::pdc::PersistentDataContainer::new();
+    data.encode_into(&mut pdc);
+    pdc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_plugin_declares_the_v36_api_and_worldedit_soft_dependency() {
+        let plugin = CoreProtectPlugin::new();
+        let meta = plugin.meta();
+        assert_eq!(meta.name, PLUGIN_NAME);
+        assert_eq!(meta.api_version, Some(ApiVersion::new(3, 6)));
+        assert_eq!(meta.soft_depends, vec!["sunrise-worldedit".to_owned()]);
+    }
+
+    #[test]
+    fn shutdown_clears_inspector_and_previews() {
+        let service = match CoreProtectService::open_in_memory(CoreProtectConfig::default()) {
+            Ok(service) => service,
+            Err(error) => panic!("in-memory engine: {error}"),
+        };
+        assert!(service.toggle_inspector("Alice"));
+        service.set_preview(PendingRollback {
+            player: "Alice".to_owned(),
+            direction: Direction::Rollback,
+            created: unix_now(),
+            blocks: Vec::new(),
+            containers: Vec::new(),
+            entities: Vec::new(),
+            items: Vec::new(),
+        });
+        assert_eq!(service.preview_count(), 1);
+        service.shutdown();
+        assert!(!service.inspector_enabled("Alice"));
+        assert_eq!(service.preview_count(), 0);
+    }
+}
