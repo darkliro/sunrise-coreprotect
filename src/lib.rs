@@ -16,6 +16,7 @@
 
 pub mod blacklist;
 pub mod config;
+pub mod inspect;
 pub mod intern;
 pub mod permissions;
 pub mod pipeline;
@@ -29,14 +30,23 @@ pub use config::{
     CoreProtectConfig, EnvFamily, FamilyTable, LoggingToggles, Node, PermissionLevel,
     PermissionTable, StorageConfig, WorldOverrides,
 };
+pub use inspect::{
+    Click, Face, InspectTarget, Inspector, Lookup, PageView, action_label, format_inspection,
+    format_line, format_row, humanize_age, inspect_target,
+};
 pub use intern::Interner;
 pub use permissions::{Family, Levels, apply_grants};
 pub use pipeline::{
     LogPipeline, PipelineConfig, PipelineError, PipelineSnapshot, PipelineStats, PushOutcome,
     StoreResult,
 };
-pub use query::{Filter, FilterError, Order, RadiusFilter, block_query_sql, parse_filter};
-pub use rollback::{ChunkBatch, Direction, RollbackPlan, RollbackStep};
+pub use query::{
+    Filter, FilterError, Flags, Order, Query, RadiusFilter, block_query_sql, parse_filter,
+    parse_flags, parse_query,
+};
+pub use rollback::{
+    ChunkBatch, Direction, PREVIEW_TTL, Preview, PreviewSessions, RollbackPlan, RollbackStep,
+};
 pub use store::{
     BlockRow, ContainerRow, EntityRow, RollbackInfo, RollbackRows, SqliteStore, StoreError,
 };

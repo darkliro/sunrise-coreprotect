@@ -128,16 +128,81 @@ impl fmt::Display for FilterError {
 
 impl Error for FilterError {}
 
-/// Parse `u:Alice t:2h r:10 a:block b:stone,dirt e:bedrock`.
+/// The `#` command flags that change how a lookup or rollback is presented, not which rows it
+/// selects. A flag is shared by every command that understands it, so `/co l #count` and
+/// `/co rollback #preview` read the same [`parse_query`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Flags {
+    /// `/co purge #optimize`: run `VACUUM` after the purge.
+    pub optimize: bool,
+    /// `/co rollback ... #preview`: open a preview a later `/co apply` or `/co cancel` drains.
+    pub preview: bool,
+    /// `/co l #count`: show only how many rows match.
+    pub count: bool,
+    /// `/co l #summary`: show per-user counts instead of rows.
+    pub summary: bool,
+    /// Suppress the chat acknowledgement of a command.
+    pub silent: bool,
+    /// Print the full filter and every matched row's detail.
+    pub verbose: bool,
+}
+
+impl Flags {
+    /// Mark the flag `name` (without the `#`) and report whether it was a command flag. An
+    /// unknown name is a pseudo user such as `#tnt`, so it is left for the caller to place.
+    fn apply(&mut self, name: &str) -> bool {
+        match name.to_ascii_lowercase().as_str() {
+            "optimize" => self.optimize = true,
+            "preview" => self.preview = true,
+            "count" => self.count = true,
+            "summary" => self.summary = true,
+            "silent" => self.silent = true,
+            "verbose" => self.verbose = true,
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// A parsed command line: the [`Filter`] plus the [`Flags`] the command layer acts on.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Query {
+    pub filter: Filter,
+    pub flags: Flags,
+}
+
+/// Parse only the `#` flags of a command line, for a caller that has already parsed its filter.
+pub fn parse_flags(input: &str) -> Result<Flags, FilterError> {
+    let mut flags = Flags::default();
+    for token in input.split_whitespace() {
+        if let Some(name) = token.strip_prefix('#') {
+            if name.is_empty() {
+                return Err(FilterError::Malformed(token.to_owned()));
+            }
+            flags.apply(name);
+        }
+    }
+    Ok(flags)
+}
+
+/// Parse a whole `/co` command line: the filter and the `#` flags together.
 ///
 /// In an `a:` value a leading `+` or `-` belongs to the CoreProtect action name: `a:-block` is
 /// "blocks broken" and `a:+block` "blocks placed", not an exclusion. `a:!chat` excludes an
 /// action instead; that `!` prefix is our own extension, as CoreProtect cannot exclude an action.
-pub fn parse_filter(input: &str, now: Timestamp) -> Result<Filter, FilterError> {
+pub fn parse_query(input: &str, now: Timestamp) -> Result<Query, FilterError> {
     let mut filter = Filter::default();
+    let mut flags = Flags::default();
     for token in input.split_whitespace() {
-        if token.starts_with('#') {
-            // `/co` hashtags (#preview, #count, #summary, ...) belong to the command layer.
+        if let Some(name) = token.strip_prefix('#') {
+            // `#preview` is a flag; `#tnt` is a pseudo user to filter on.
+            if name.is_empty() {
+                return Err(FilterError::Malformed(token.to_owned()));
+            }
+            if flags.apply(name) {
+                continue;
+            }
+            filter.users.push(token.to_owned());
             continue;
         }
         let Some((key, value)) = token.split_once(':') else {
@@ -175,7 +240,12 @@ pub fn parse_filter(input: &str, now: Timestamp) -> Result<Filter, FilterError> 
             _ => return Err(FilterError::UnknownKey(key.to_owned())),
         }
     }
-    Ok(filter)
+    Ok(Query { filter, flags })
+}
+
+/// Parse just the [`Filter`] of a command line, ignoring the `#` flags it also carries.
+pub fn parse_filter(input: &str, now: Timestamp) -> Result<Filter, FilterError> {
+    parse_query(input, now).map(|query| query.filter)
 }
 
 /// `u:Alice,Bob` and `u:-Eve`: comma separated names, a leading `-` excludes.
@@ -1158,5 +1228,122 @@ mod tests {
         assert!(built.sql.contains("WHERE w.name = ?"));
         assert!(built.sql.contains("ORDER BY b.timestamp ASC"));
         assert_eq!(built.params.len(), 3);
+    }
+
+    #[test]
+    fn command_flags_are_parsed_apart_from_the_filter() {
+        let query = parse_query(
+            "u:Alice t:1h #optimize #preview #count #summary #silent #verbose",
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(query.filter.users, vec!["Alice".to_owned()]);
+        assert_eq!(query.filter.since, Some(NOW - 3_600));
+        assert_eq!(
+            query.flags,
+            Flags {
+                optimize: true,
+                preview: true,
+                count: true,
+                summary: true,
+                silent: true,
+                verbose: true,
+            }
+        );
+        // The filter-only entry point drops the flags but keeps the filter.
+        let filter = parse_filter("u:Alice #preview #count", NOW).unwrap();
+        assert_eq!(filter.users, vec!["Alice".to_owned()]);
+    }
+
+    #[test]
+    fn parse_flags_reads_flags_whatever_their_case_and_ignores_the_rest() {
+        let flags = parse_flags("u:Alice #COUNT t:1h #Verbose Notch").unwrap();
+        assert_eq!(
+            flags,
+            Flags {
+                count: true,
+                verbose: true,
+                ..Flags::default()
+            }
+        );
+        assert_eq!(parse_flags("u:Alice t:1h"), Ok(Flags::default()));
+    }
+
+    #[test]
+    fn a_pseudo_user_is_a_user_filter_not_a_command_flag() {
+        let query = parse_query("u:#tnt #preview", NOW).unwrap();
+        assert_eq!(query.filter.users, vec!["#tnt".to_owned()]);
+        assert!(query.flags.preview);
+
+        let query = parse_query("#creeper", NOW).unwrap();
+        assert_eq!(query.filter.users, vec!["#creeper".to_owned()]);
+        assert_eq!(query.flags, Flags::default());
+    }
+
+    #[test]
+    fn an_empty_hashtag_is_malformed() {
+        assert!(matches!(
+            parse_query("# t:1h", NOW),
+            Err(FilterError::Malformed(_))
+        ));
+        assert!(matches!(parse_flags("#"), Err(FilterError::Malformed(_))));
+    }
+
+    #[test]
+    fn durations_accept_decimals_concatenated_units_and_ranges() {
+        let filter = parse_filter("t:1.5h", NOW).unwrap();
+        assert_eq!(filter.since, Some(NOW - 5_400));
+        assert_eq!(filter.until, None);
+
+        let filter = parse_filter("t:5d2h", NOW).unwrap();
+        assert_eq!(filter.since, Some(NOW - (5 * 86_400 + 2 * 3_600)));
+
+        let filter = parse_filter("t:1h15m30s", NOW).unwrap();
+        assert_eq!(filter.since, Some(NOW - (3_600 + 15 * 60 + 30)));
+
+        let filter = parse_filter("t:90", NOW).unwrap();
+        assert_eq!(filter.since, Some(NOW - 90));
+
+        let filter = parse_filter("t:1.5h-3h", NOW).unwrap();
+        assert_eq!(filter.since, Some(NOW - 3 * 3_600));
+        assert_eq!(filter.until, Some(NOW - 5_400));
+    }
+
+    #[test]
+    fn every_key_alias_lands_in_the_same_field() {
+        for key in ["u", "user", "users", "p"] {
+            let filter = parse_filter(&format!("{key}:Alice"), NOW).unwrap();
+            assert_eq!(filter.users, vec!["Alice".to_owned()], "{key}");
+        }
+        for key in [
+            "i", "include", "b", "block", "blocks", "item", "items", "type",
+        ] {
+            let filter = parse_filter(&format!("{key}:stone"), NOW).unwrap();
+            assert_eq!(
+                filter.include_materials,
+                vec!["minecraft:stone".to_owned()],
+                "{key}"
+            );
+        }
+        for key in ["e", "exclude"] {
+            let filter = parse_filter(&format!("{key}:stone"), NOW).unwrap();
+            assert_eq!(
+                filter.exclude_materials,
+                vec!["minecraft:stone".to_owned()],
+                "{key}"
+            );
+        }
+        for key in ["a", "action"] {
+            let filter = parse_filter(&format!("{key}:break"), NOW).unwrap();
+            assert_eq!(filter.actions, vec![Action::BlockBreak], "{key}");
+        }
+        for key in ["r", "radius"] {
+            let filter = parse_filter(&format!("{key}:8"), NOW).unwrap();
+            assert_eq!(filter.radius.map(|area| area.radius), Some(8), "{key}");
+        }
+        for key in ["t", "time"] {
+            let filter = parse_filter(&format!("{key}:2h"), NOW).unwrap();
+            assert_eq!(filter.since, Some(NOW - 7_200), "{key}");
+        }
     }
 }

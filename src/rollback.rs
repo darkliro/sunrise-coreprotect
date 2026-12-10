@@ -109,6 +109,125 @@ impl RollbackPlan {
     }
 }
 
+/// How long an untouched preview stays live, in seconds. A moderator who walks away should not
+/// leave a stale plan that a much later `/co apply` would surprise them with.
+pub const PREVIEW_TTL: Timestamp = 300;
+
+/// A `#preview` rollback or restore waiting for the same player's `/co apply` or `/co cancel`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Preview {
+    pub player: String,
+    pub direction: Direction,
+    pub created: Timestamp,
+    pub plan: RollbackPlan,
+}
+
+impl Preview {
+    pub fn new(
+        player: impl Into<String>,
+        direction: Direction,
+        plan: RollbackPlan,
+        created: Timestamp,
+    ) -> Self {
+        Self {
+            player: player.into(),
+            direction,
+            created,
+            plan,
+        }
+    }
+
+    pub fn total_steps(&self) -> usize {
+        self.plan.total_steps()
+    }
+
+    pub fn chunk_count(&self) -> usize {
+        self.plan.chunk_count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.plan.is_empty()
+    }
+
+    /// Drain at most `budget` steps this tick, exactly like [`RollbackPlan::take`].
+    pub fn take(&mut self, budget: usize) -> Vec<RollbackStep> {
+        self.plan.take(budget)
+    }
+
+    /// Whether the preview is older than `ttl` seconds at `now`.
+    pub fn is_expired(&self, now: Timestamp, ttl: Timestamp) -> bool {
+        now.saturating_sub(self.created) > ttl
+    }
+}
+
+/// The previews still waiting for an apply or cancel, one per player.
+///
+/// The key is the player's name, compared case-insensitively, so a `/co rollback #preview` and a
+/// later `/co apply` from the same player find the same plan without the command layer holding
+/// any state of its own.
+#[derive(Clone, Debug, Default)]
+pub struct PreviewSessions {
+    pending: std::collections::HashMap<String, Preview>,
+}
+
+impl PreviewSessions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Open a preview for `player`, replacing and returning the one it already had.
+    pub fn open(
+        &mut self,
+        player: &str,
+        direction: Direction,
+        plan: RollbackPlan,
+        created: Timestamp,
+    ) -> Option<Preview> {
+        self.pending.insert(
+            player_key(player),
+            Preview::new(player, direction, plan, created),
+        )
+    }
+
+    /// Take the player's preview so `/co apply` can drain it.
+    pub fn take(&mut self, player: &str) -> Option<Preview> {
+        self.pending.remove(&player_key(player))
+    }
+
+    /// Drop the player's preview for `/co cancel`, returning it when one was pending.
+    pub fn cancel(&mut self, player: &str) -> Option<Preview> {
+        self.pending.remove(&player_key(player))
+    }
+
+    pub fn peek(&self, player: &str) -> Option<&Preview> {
+        self.pending.get(&player_key(player))
+    }
+
+    pub fn is_pending(&self, player: &str) -> bool {
+        self.pending.contains_key(&player_key(player))
+    }
+
+    /// Remove every preview older than `ttl` at `now`, returning how many were dropped.
+    pub fn prune(&mut self, now: Timestamp, ttl: Timestamp) -> usize {
+        let before = self.pending.len();
+        self.pending
+            .retain(|_, preview| !preview.is_expired(now, ttl));
+        before - self.pending.len()
+    }
+
+    pub fn len(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+}
+
+fn player_key(player: &str) -> String {
+    player.trim().to_ascii_lowercase()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,5 +315,99 @@ mod tests {
         let plan = RollbackPlan::from_rows(&rows, Direction::Rollback);
         assert_eq!(plan.batches()[0].steps[0].chunk, (-1, 0));
         assert_eq!(plan.batches()[0].steps[0].pos, Position::new(-1, 64, 2));
+    }
+
+    fn plan(rows: &[BlockRow]) -> RollbackPlan {
+        RollbackPlan::from_rows(rows, Direction::Rollback)
+    }
+
+    #[test]
+    fn a_preview_is_scoped_to_the_player_who_opened_it() {
+        let rows = vec![row(1, 10, Position::new(0, 64, 0))];
+        let mut sessions = PreviewSessions::new();
+        assert!(
+            sessions
+                .open("Alice", Direction::Rollback, plan(&rows), 100)
+                .is_none()
+        );
+        assert!(sessions.is_pending("alice"));
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions.peek("ALICE").map(Preview::total_steps), Some(1));
+
+        // Another player has no preview and cannot take Alice's.
+        assert!(sessions.peek("Bob").is_none());
+        assert!(sessions.take("Bob").is_none());
+        assert!(sessions.is_pending("Alice"));
+    }
+
+    #[test]
+    fn opening_again_replaces_the_players_previous_preview() {
+        let first = vec![row(1, 10, Position::new(0, 64, 0))];
+        let second = vec![
+            row(2, 20, Position::new(1, 64, 1)),
+            row(3, 30, Position::new(2, 64, 2)),
+        ];
+        let mut sessions = PreviewSessions::new();
+        sessions.open("Alice", Direction::Rollback, plan(&first), 100);
+        let replaced = sessions.open("alice", Direction::Restore, plan(&second), 200);
+        assert_eq!(replaced.map(|preview| preview.total_steps()), Some(1));
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(
+            sessions
+                .peek("Alice")
+                .map(|preview| { (preview.direction, preview.created, preview.total_steps()) }),
+            Some((Direction::Restore, 200, 2))
+        );
+    }
+
+    #[test]
+    fn apply_takes_the_plan_and_cancel_drops_it() {
+        let rows = vec![
+            row(1, 40, Position::new(1, 64, 1)),
+            row(2, 30, Position::new(2, 64, 2)),
+        ];
+        let mut sessions = PreviewSessions::new();
+        sessions.open("Alice", Direction::Rollback, plan(&rows), 100);
+        let mut applied = sessions.take("alice").expect("preview for Alice");
+        assert_eq!(applied.direction, Direction::Rollback);
+        assert_eq!(applied.take(1).len(), 1);
+        assert_eq!(applied.take(1).len(), 1);
+        assert!(applied.is_empty());
+        assert!(!sessions.is_pending("Alice"));
+
+        sessions.open("Bob", Direction::Restore, plan(&rows), 100);
+        let cancelled = sessions.cancel("bob");
+        assert_eq!(
+            cancelled.map(|preview| preview.direction),
+            Some(Direction::Restore)
+        );
+        assert!(!sessions.is_pending("Bob"));
+        assert!(sessions.cancel("Bob").is_none());
+    }
+
+    #[test]
+    fn stale_previews_are_pruned_without_touching_fresh_ones() {
+        let rows = vec![row(1, 10, Position::new(0, 64, 0))];
+        let mut sessions = PreviewSessions::new();
+        sessions.open("Alice", Direction::Rollback, plan(&rows), 100);
+        sessions.open("Bob", Direction::Rollback, plan(&rows), 1_000);
+
+        assert!(
+            !sessions
+                .peek("Alice")
+                .expect("Alice")
+                .is_expired(200, PREVIEW_TTL)
+        );
+        assert!(
+            sessions
+                .peek("Alice")
+                .expect("Alice")
+                .is_expired(1_001, PREVIEW_TTL)
+        );
+
+        let dropped = sessions.prune(1_001, PREVIEW_TTL);
+        assert_eq!(dropped, 1);
+        assert!(!sessions.is_pending("Alice"));
+        assert!(sessions.is_pending("Bob"));
     }
 }
