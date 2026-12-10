@@ -87,6 +87,27 @@ impl From<rusqlite::Error> for StoreError {
     }
 }
 
+/// The value of a log row's `rolled_back` column: `0` live, `1` rolled back, `2` restored.
+///
+/// The flag lives on the live row, so an undo is just flipping the row back to
+/// [`RollbackState::Live`]; there is no shadow copy to swap in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RollbackState {
+    Live,
+    RolledBack,
+    Restored,
+}
+
+impl RollbackState {
+    pub const fn code(self) -> i64 {
+        match self {
+            RollbackState::Live => 0,
+            RollbackState::RolledBack => 1,
+            RollbackState::Restored => 2,
+        }
+    }
+}
+
 /// How a database file is opened.
 #[derive(Clone, Copy, Debug)]
 pub struct StoreOptions {

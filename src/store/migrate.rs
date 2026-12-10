@@ -2,8 +2,8 @@
 //!
 //! The file carries one `schema_version` row with the version this binary writes. A file written
 //! before versioning (our tables, no version table) is the only kind that existed when migration 1
-//! shipped, so it adopts v1 with an `INSERT`: migration 1 is `SCHEMA`, whose every statement is
-//! `CREATE ... IF NOT EXISTS`. A later migration must extend that branch instead of assuming it.
+//! shipped, so it adopts v1 by running every later migration: migration 1 is `SCHEMA`, whose every
+//! statement is `CREATE ... IF NOT EXISTS`, and the newer entries only add tables.
 //!
 //! A file from a newer build is refused, never opened read-only, and a Java CoreProtect file is
 //! refused before any of our DDL can land in it.
@@ -50,11 +50,8 @@ pub(super) fn migrate(conn: &Connection) -> Result<i64, StoreError> {
     }
 
     if has_our_tables {
-        // Pre-version file: only a version row is missing, which is why v1 is `SCHEMA` verbatim.
-        let transaction = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-        transaction.execute_batch(VERSION_TABLE)?;
-        stamp(&transaction, SCHEMA_VERSION)?;
-        transaction.commit()?;
+        // Pre-version file: v1's tables are there, so start from 1 and create every later table.
+        apply_pending(conn, 1)?;
         return Ok(SCHEMA_VERSION);
     }
 
@@ -72,6 +69,7 @@ pub(super) fn migrate(conn: &Connection) -> Result<i64, StoreError> {
 /// Apply every migration newer than `from` and move the version row along, in one transaction.
 fn apply_pending(conn: &Connection, from: i64) -> Result<(), StoreError> {
     let transaction = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    transaction.execute_batch(VERSION_TABLE)?;
     for (version, sql) in MIGRATIONS {
         if *version <= from {
             continue;
@@ -79,6 +77,9 @@ fn apply_pending(conn: &Connection, from: i64) -> Result<(), StoreError> {
         transaction.execute_batch(sql)?;
         stamp(&transaction, *version)?;
     }
+    // A pre-version file has no row yet; when nothing newer than `from` exists this still inserts
+    // the current version instead of leaving the file unstamped.
+    stamp(&transaction, SCHEMA_VERSION)?;
     transaction.commit()?;
     Ok(())
 }
@@ -153,23 +154,64 @@ mod tests {
             .collect()
     }
 
+    /// Every CoreProtect 22.4 table and the table of ours that satisfies it. The five tables at
+    /// the end are the ones migration 2 adds verbatim; the rest are interned or shared.
+    const CORE_TABLES: [(&str, &str); 18] = [
+        ("co_art_map", "art_map"),
+        ("co_block", "block_logs"),
+        ("co_blockdata_map", "blockdata_map"),
+        ("co_chat", "message_logs"),
+        ("co_command", "message_logs"),
+        ("co_container", "container_logs"),
+        ("co_database_lock", "database_lock"),
+        ("co_entity", "entity_logs"),
+        ("co_entity_map", "entity_map"),
+        ("co_item", "item_logs"),
+        ("co_material_map", "materials"),
+        ("co_session", "session_logs"),
+        ("co_sign", "sign"),
+        ("co_skull", "skull"),
+        ("co_user", "users"),
+        ("co_username_log", "username_log"),
+        ("co_version", "schema_version"),
+        ("co_world", "worlds"),
+    ];
+
     #[test]
     fn a_fresh_file_is_stamped_with_the_schema_version_and_every_table() {
         let dir = temp_dir();
         let store = SqliteStore::open(dir.join("logs.db")).unwrap();
         assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
         let tables = table_names(&store);
-        for name in [
-            "block_logs",
-            "container_logs",
-            "entity_logs",
-            "message_logs",
-            "item_logs",
-            "session_logs",
-            "username_log",
-            "schema_version",
-        ] {
-            assert!(tables.iter().any(|table| table == name), "missing {name}");
+        for (upstream, ours) in CORE_TABLES {
+            assert!(
+                tables.iter().any(|table| table == ours),
+                "missing {upstream} as {ours}"
+            );
+        }
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_v1_file_gains_the_parity_tables_when_opened() {
+        let dir = temp_dir();
+        let path = dir.join("logs.db");
+        {
+            let store = SqliteStore::open(&path).unwrap();
+            let conn = &store.conn;
+            for table in ["art_map", "blockdata_map", "entity_map", "sign", "skull"] {
+                conn.execute_batch(&format!("DROP TABLE {table}")).unwrap();
+            }
+            conn.execute("UPDATE schema_version SET version = 1", [])
+                .unwrap();
+        }
+
+        let store = SqliteStore::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+        let tables = table_names(&store);
+        for table in ["art_map", "blockdata_map", "entity_map", "sign", "skull"] {
+            assert!(tables.iter().any(|name| name == table), "missing {table}");
         }
         drop(store);
         let _ = std::fs::remove_dir_all(dir);

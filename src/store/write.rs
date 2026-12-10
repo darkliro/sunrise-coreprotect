@@ -9,7 +9,7 @@ use rusqlite::{Connection, params, params_from_iter};
 use super::super::types::{
     Action, LogEvent, MaterialId, Position, RecordId, Timestamp, UserId, WorldId,
 };
-use super::{SqliteStore, StoreError, StoreOptions, lock, migrate};
+use super::{RollbackState, SqliteStore, StoreError, StoreOptions, lock, migrate};
 use crate::intern::Interner;
 
 enum Resolved {
@@ -482,17 +482,36 @@ impl SqliteStore {
     }
 
     /// Set the `rolled_back` flag of `ids` in every log table that carries one. Returns the rows
-    /// changed.
+    /// changed. `true` writes [`RollbackState::RolledBack`], `false` writes
+    /// [`RollbackState::Live`]; use [`Self::set_rollback_state`] for a restore.
     pub fn mark_rolled_back(
         &self,
         ids: &[RecordId],
         rolled_back: bool,
     ) -> Result<usize, StoreError> {
+        let state = if rolled_back {
+            RollbackState::RolledBack
+        } else {
+            RollbackState::Live
+        };
+        self.set_rollback_state(ids, state)
+    }
+
+    /// Write `state` into the `rolled_back` column of `ids`, on the live rows themselves.
+    ///
+    /// The column is the undo switch: a move writes `1`, a restore `2`, and an undo flips the ids
+    /// back to `0`. Every log table that carries the column is updated, so an id that belongs to
+    /// another table simply matches nothing.
+    pub fn set_rollback_state(
+        &self,
+        ids: &[RecordId],
+        state: RollbackState,
+    ) -> Result<usize, StoreError> {
         if ids.is_empty() {
             return Ok(0);
         }
         let mut values = Vec::with_capacity(ids.len() + 1);
-        values.push(Value::Integer(if rolled_back { 1 } else { 0 }));
+        values.push(Value::Integer(state.code()));
         values.extend(ids.iter().copied().map(Value::Integer));
         let placeholders = vec!["?"; ids.len()].join(", ");
         let mut changed = 0;
@@ -686,6 +705,59 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn the_rolled_back_column_round_trips_live_rolled_back_and_restored() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store
+            .insert_batch(&[block(
+                "Alice",
+                "minecraft:overworld",
+                Position::new(7, 64, 7),
+                "minecraft:air",
+                "minecraft:stone",
+            )])
+            .unwrap();
+        let id = store
+            .block_at("minecraft:overworld", Position::new(7, 64, 7), 10, 0)
+            .unwrap()[0]
+            .id;
+        let raw = |store: &SqliteStore| -> i64 {
+            store
+                .conn
+                .query_row(
+                    "SELECT rolled_back FROM block_logs WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(raw(&store), RollbackState::Live.code());
+
+        assert_eq!(
+            store
+                .set_rollback_state(&[id], RollbackState::RolledBack)
+                .unwrap(),
+            1
+        );
+        assert_eq!(raw(&store), 1, "a rollback writes 1 on the live row");
+
+        assert_eq!(
+            store
+                .set_rollback_state(&[id], RollbackState::Restored)
+                .unwrap(),
+            1
+        );
+        assert_eq!(raw(&store), 2, "a restore writes 2 on the live row");
+
+        assert_eq!(
+            store
+                .set_rollback_state(&[id], RollbackState::Live)
+                .unwrap(),
+            1
+        );
+        assert_eq!(raw(&store), 0, "an undo flips the same row back to live");
     }
 
     #[test]

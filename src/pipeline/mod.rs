@@ -21,8 +21,8 @@ use worker::worker_loop;
 
 use super::query::{Filter, Order};
 use super::store::{
-    BlockRow, ContainerRow, EntityRow, ItemRow, MessageRow, RollbackInfo, RollbackRows, SessionRow,
-    SqliteStore, StoreError, UsernameRow,
+    BlockRow, ContainerRow, EntityRow, ItemRow, MessageRow, RollbackInfo, RollbackRows,
+    RollbackState, SessionRow, SqliteStore, StoreError, UsernameRow,
 };
 use super::types::{LogEvent, Position, RecordId, Table};
 
@@ -498,12 +498,23 @@ impl LogPipeline {
         ids: Vec<RecordId>,
         rolled_back: bool,
     ) -> Result<Receiver<StoreResult<usize>>, PipelineError> {
+        let state = if rolled_back {
+            RollbackState::RolledBack
+        } else {
+            RollbackState::Live
+        };
+        self.set_rollback_state(ids, state)
+    }
+
+    /// Write the exact tri-state `rolled_back` value on the live rows: a restore uses
+    /// [`RollbackState::Restored`], an undo [`RollbackState::Live`].
+    pub fn set_rollback_state(
+        &self,
+        ids: Vec<RecordId>,
+        state: RollbackState,
+    ) -> Result<Receiver<StoreResult<usize>>, PipelineError> {
         let (reply, received) = mpsc::sync_channel(1);
-        self.send(Command::MarkRolledBack {
-            ids,
-            rolled_back,
-            reply,
-        })?;
+        self.send(Command::SetRollbackState { ids, state, reply })?;
         Ok(received)
     }
 
@@ -530,12 +541,29 @@ impl LogPipeline {
         ids: Vec<RecordId>,
         rolled_back: bool,
     ) -> Result<Receiver<StoreResult<usize>>, PipelineError> {
+        let state = if rolled_back {
+            RollbackState::RolledBack
+        } else {
+            RollbackState::Live
+        };
+        self.apply_rollback_state(rollback_id, table, ids, state)
+    }
+
+    /// [`Self::apply_rollback`] with the exact tri-state value: a restore passes
+    /// [`RollbackState::Restored`].
+    pub fn apply_rollback_state(
+        &self,
+        rollback_id: RecordId,
+        table: Table,
+        ids: Vec<RecordId>,
+        state: RollbackState,
+    ) -> Result<Receiver<StoreResult<usize>>, PipelineError> {
         let (reply, received) = mpsc::sync_channel(1);
         self.send(Command::ApplyRollback {
             rollback_id,
             table,
             ids,
-            rolled_back,
+            state,
             reply,
         })?;
         Ok(received)
@@ -621,6 +649,19 @@ impl Drop for LogPipeline {
 mod tests {
     use super::*;
     use crate::types::{Action, BlockRecord, MessageRecord, SessionRecord, UsernameRecord};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir() -> std::path::PathBuf {
+        let unique = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "sunrise-coreprotect-pipeline-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     fn event(user: &str, pos: Position, old: &str, new: &str, timestamp: i64) -> LogEvent {
         let mut record = BlockRecord::new(user, "minecraft:overworld", pos, Action::BlockPlace);
@@ -816,6 +857,94 @@ mod tests {
         );
         assert!(found[0].rolled_back);
         pipeline.shutdown().unwrap();
+    }
+
+    #[test]
+    fn a_restored_state_goes_through_the_worker_and_reads_as_flagged() {
+        let pipeline = pipeline();
+        pipeline.log(event(
+            "Alice",
+            Position::new(8, 64, 8),
+            "minecraft:air",
+            "minecraft:stone",
+            800,
+        ));
+        pipeline.flush(Duration::from_secs(2)).unwrap();
+        let id = rows(
+            pipeline
+                .block_at("minecraft:overworld", Position::new(8, 64, 8), 10, 0)
+                .unwrap(),
+        )[0]
+        .id;
+        assert_eq!(
+            answer(
+                pipeline
+                    .set_rollback_state(vec![id], RollbackState::Restored)
+                    .unwrap()
+            ),
+            1
+        );
+        assert!(
+            rows(
+                pipeline
+                    .block_at("minecraft:overworld", Position::new(8, 64, 8), 10, 0)
+                    .unwrap()
+            )[0]
+            .rolled_back
+        );
+        assert_eq!(
+            answer(
+                pipeline
+                    .set_rollback_state(vec![id], RollbackState::Live)
+                    .unwrap()
+            ),
+            1
+        );
+        assert!(
+            !rows(
+                pipeline
+                    .block_at("minecraft:overworld", Position::new(8, 64, 8), 10, 0)
+                    .unwrap()
+            )[0]
+            .rolled_back
+        );
+        pipeline.shutdown().unwrap();
+    }
+
+    #[test]
+    fn a_file_backed_wal_batch_flushes_cleanly() {
+        let dir = temp_dir();
+        let path = dir.join("logs.db");
+        let store = SqliteStore::open(&path).unwrap();
+        assert_eq!(store.journal_mode().unwrap().to_ascii_lowercase(), "wal");
+        let pipeline = LogPipeline::start(
+            store,
+            PipelineConfig {
+                queue_capacity: 64,
+                batch_interval: Duration::from_secs(5),
+                batch_events: 8,
+                ..PipelineConfig::default()
+            },
+        );
+        for step in 0..16 {
+            pipeline.log(event(
+                "Alice",
+                Position::new(step, 64, 0),
+                "minecraft:air",
+                "minecraft:stone",
+                1_000 + i64::from(step),
+            ));
+        }
+        pipeline.flush(Duration::from_secs(2)).unwrap();
+        assert_eq!(pipeline.stats().written, 16);
+        assert_eq!(all_blocks(&pipeline).len(), 16);
+        let wal = path.with_file_name(format!(
+            "{}-wal",
+            path.file_name().unwrap().to_string_lossy()
+        ));
+        assert!(wal.exists(), "the batch was committed through the WAL");
+        pipeline.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -4,8 +4,8 @@ use std::sync::mpsc::SyncSender;
 
 use super::super::query::{Filter, Order};
 use super::super::store::{
-    BlockRow, ContainerRow, EntityRow, ItemRow, MessageRow, RollbackInfo, RollbackRows, SessionRow,
-    SqliteStore, UsernameRow,
+    BlockRow, ContainerRow, EntityRow, ItemRow, MessageRow, RollbackInfo, RollbackRows,
+    RollbackState, SessionRow, SqliteStore, UsernameRow,
 };
 use super::super::types::{LogEvent, Position, RecordId, Table};
 use super::StoreResult;
@@ -110,9 +110,9 @@ pub(super) enum Command {
         offset: u32,
         reply: SyncSender<StoreResult<Vec<UsernameRow>>>,
     },
-    MarkRolledBack {
+    SetRollbackState {
         ids: Vec<RecordId>,
-        rolled_back: bool,
+        state: RollbackState,
         reply: SyncSender<StoreResult<usize>>,
     },
     BeginRollback {
@@ -124,7 +124,7 @@ pub(super) enum Command {
         rollback_id: RecordId,
         table: Table,
         ids: Vec<RecordId>,
-        rolled_back: bool,
+        state: RollbackState,
         reply: SyncSender<StoreResult<usize>>,
     },
     RollbackRows {
@@ -290,12 +290,8 @@ pub(super) fn handle(command: Command, store: &mut SqliteStore) -> bool {
             let _ = reply.send(store.query_usernames(&filter, order, limit, offset));
             true
         }
-        Command::MarkRolledBack {
-            ids,
-            rolled_back,
-            reply,
-        } => {
-            let _ = reply.send(store.mark_rolled_back(&ids, rolled_back));
+        Command::SetRollbackState { ids, state, reply } => {
+            let _ = reply.send(store.set_rollback_state(&ids, state));
             true
         }
         Command::BeginRollback {
@@ -310,10 +306,10 @@ pub(super) fn handle(command: Command, store: &mut SqliteStore) -> bool {
             rollback_id,
             table,
             ids,
-            rolled_back,
+            state,
             reply,
         } => {
-            let _ = reply.send(store.apply_rollback(rollback_id, table, &ids, rolled_back));
+            let _ = reply.send(store.apply_rollback_state(rollback_id, table, &ids, state));
             true
         }
         Command::RollbackRows { rollback_id, reply } => {

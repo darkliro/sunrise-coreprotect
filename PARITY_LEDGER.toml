@@ -11,20 +11,20 @@
 #          plugin: owned by the plugin facade, out of this crate's scope
 
 tables = [
-  { upstream = "co_art_map", ours = [], status = "pending", note = "map-art ids; nothing writes or reads them yet" },
+  { upstream = "co_art_map", ours = ["art_map"], status = "core", note = "map-art ids interned in the parity table" },
   { upstream = "co_block", ours = ["block_logs", "block_rolled_back"], status = "core", note = "one row per block write, plus the undo mirror" },
-  { upstream = "co_blockdata_map", ours = [], status = "pending", note = "we intern block states by name in materials and keep no legacy data map" },
+  { upstream = "co_blockdata_map", ours = ["blockdata_map"], status = "core", note = "legacy block-state data interned in the parity table" },
   { upstream = "co_chat", ours = ["message_logs", "message_rolled_back"], status = "core", note = "chat rows share message_logs behind a:chat" },
   { upstream = "co_command", ours = ["message_logs", "message_rolled_back"], status = "core", note = "command rows share message_logs behind a:command" },
   { upstream = "co_container", ours = ["container_logs", "container_rolled_back"], status = "core", note = "slot-level container diff rows" },
   { upstream = "co_database_lock", ours = ["store::lock"], status = "core", note = "cross-process lock file instead of a table" },
   { upstream = "co_entity", ours = ["entity_logs", "entity_rolled_back"], status = "core", note = "kill, spawn and transform rows" },
-  { upstream = "co_entity_map", ours = [], status = "pending", note = "no entity data interning yet" },
+  { upstream = "co_entity_map", ours = ["entity_map"], status = "core", note = "entity data interned in the parity table" },
   { upstream = "co_item", ours = ["item_logs", "item_rolled_back"], status = "core", note = "drops, pickups and container item moves" },
   { upstream = "co_material_map", ours = ["materials"], status = "core", note = "bidirectional interned material table" },
   { upstream = "co_session", ours = ["session_logs", "session_rolled_back"], status = "core", note = "login and logout rows" },
-  { upstream = "co_sign", ours = [], status = "pending", note = "sign text has no table of its own; the sign-text toggle is wired but unused" },
-  { upstream = "co_skull", ours = [], status = "pending", note = "player head profiles are not stored" },
+  { upstream = "co_sign", ours = ["sign"], status = "core", note = "sign text, colour, waxed and face columns in the parity table" },
+  { upstream = "co_skull", ours = ["skull"], status = "core", note = "player head owner rows in the parity table" },
   { upstream = "co_user", ours = ["users"], status = "core", note = "interned usernames, pseudo users included" },
   { upstream = "co_username_log", ours = ["username_log", "username_rolled_back"], status = "core", note = "rename history behind a:username" },
   { upstream = "co_version", ours = ["store::schema", "store::migrate"], status = "core", note = "SCHEMA_VERSION plus forward migrations replace the co_version rows" },
@@ -185,7 +185,7 @@ updated = "2026-12-10"
 
 [counts]
 tables = 18
-tables_core = 13
+tables_core = 18
 commands = 15
 commands_core = 0
 commands_primitive = 12

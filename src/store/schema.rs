@@ -1,5 +1,8 @@
-/// The schema, in the order the indices are built. `rolled_back` is the one mutable flag: a
-/// rollback sets it, a restore clears it.
+/// The schema, in the order the indices are built.
+///
+/// `rolled_back` on a log table is a tri-state integer: `0` live, `1` rolled back, `2` restored.
+/// A move flags its rows and an undo flips them back to `0`; the value is carried on the live row,
+/// never in a shadow copy.
 pub(super) const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS users (
     id   INTEGER PRIMARY KEY,
@@ -235,12 +238,66 @@ CREATE INDEX IF NOT EXISTS session_rolled_back_rollback
     ON session_rolled_back (rollback_id);
 "#;
 
+/// The five CoreProtect 22.4 tables the interned schema did not yet carry. Their columns and
+/// indices match `Database.createDatabaseTables` for SQLite, minus the configurable `co_` prefix.
+pub(super) const PARITY_TABLES: &str = r#"
+CREATE TABLE IF NOT EXISTS art_map (
+    id  INTEGER,
+    art TEXT
+);
+CREATE INDEX IF NOT EXISTS art_map_id_index ON art_map (id);
+
+CREATE TABLE IF NOT EXISTS blockdata_map (
+    id   INTEGER,
+    data TEXT
+);
+CREATE INDEX IF NOT EXISTS blockdata_map_id_index ON blockdata_map (id);
+
+CREATE TABLE IF NOT EXISTS entity_map (
+    id     INTEGER,
+    entity TEXT
+);
+CREATE INDEX IF NOT EXISTS entity_map_id_index ON entity_map (id);
+
+CREATE TABLE IF NOT EXISTS sign (
+    time            INTEGER,
+    user            INTEGER,
+    wid             INTEGER,
+    x               INTEGER,
+    y               INTEGER,
+    z               INTEGER,
+    action          INTEGER,
+    color           INTEGER,
+    color_secondary INTEGER,
+    data            INTEGER,
+    waxed           INTEGER,
+    face            INTEGER,
+    line_1          TEXT,
+    line_2          TEXT,
+    line_3          TEXT,
+    line_4          TEXT,
+    line_5          TEXT,
+    line_6          TEXT,
+    line_7          TEXT,
+    line_8          TEXT
+);
+CREATE INDEX IF NOT EXISTS sign_index ON sign (wid, x, z, time);
+CREATE INDEX IF NOT EXISTS sign_user_index ON sign (user, time);
+CREATE INDEX IF NOT EXISTS sign_time_index ON sign (time);
+
+CREATE TABLE IF NOT EXISTS skull (
+    id    INTEGER PRIMARY KEY ASC,
+    time  INTEGER,
+    owner TEXT
+);
+"#;
+
 /// The schema version this binary writes and reads.
-pub(super) const SCHEMA_VERSION: i64 = 1;
+pub(super) const SCHEMA_VERSION: i64 = 2;
 
 /// Ordered migrations; each is applied exactly once and is idempotent for a fresh file.
 ///
 /// Append only: never edit a shipped entry. Migration 1 is the whole original schema and every
 /// statement is `CREATE ... IF NOT EXISTS`, which is why a file written before versioning adopts
-/// v1 without any DDL on its tables.
-pub(super) const MIGRATIONS: &[(i64, &str)] = &[(1, SCHEMA)];
+/// v1 without any DDL on its tables. Migration 2 adds the remaining CoreProtect 22.4 tables.
+pub(super) const MIGRATIONS: &[(i64, &str)] = &[(1, SCHEMA), (2, PARITY_TABLES)];

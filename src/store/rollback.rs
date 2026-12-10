@@ -8,7 +8,7 @@ use super::super::types::{Action, Position, RecordId, Table, Timestamp, unix_now
 use super::read::{
     BlockRow, ContainerRow, EntityRow, ItemRow, read_block, read_container, read_item,
 };
-use super::{SqliteStore, StoreError};
+use super::{RollbackState, SqliteStore, StoreError};
 
 /// One logged move (`/co rollback` or `/co restore`) that has not been undone yet.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -167,17 +167,36 @@ impl SqliteStore {
     /// Copy `ids` of `table` into its mirror under `rollback_id`, then set their `rolled_back`
     /// flag. Returns the rows copied, all in one transaction.
     ///
-    /// The mirror is the undo ledger: each copied row keeps its pre-move columns, so
+    /// `true` writes [`RollbackState::RolledBack`] and `false` writes [`RollbackState::Live`]; a
+    /// restore uses [`Self::apply_rollback_state`] with [`RollbackState::Restored`]. The mirror is
+    /// the undo ledger: each copied row keeps its pre-move columns, so
     /// [`SqliteStore::rollback_rows`] can read back what the world looked like before the move.
-    /// A row already carrying the requested `rolled_back` value is skipped, so applying the same
-    /// ids twice copies and flags nothing the second time, and an id that is not in `table` (or
-    /// belongs to another table) is never flagged. The move's `rows` count grows by the copy.
+    /// A row already carrying the requested state is skipped, so applying the same ids twice
+    /// copies and flags nothing the second time, and an id that is not in `table` (or belongs to
+    /// another table) is never flagged. The move's `rows` count grows by the copy.
     pub fn apply_rollback(
         &self,
         rollback_id: RecordId,
         table: Table,
         ids: &[RecordId],
         rolled_back: bool,
+    ) -> Result<usize, StoreError> {
+        let state = if rolled_back {
+            RollbackState::RolledBack
+        } else {
+            RollbackState::Live
+        };
+        self.apply_rollback_state(rollback_id, table, ids, state)
+    }
+
+    /// [`Self::apply_rollback`] with the exact tri-state value to write: a restore writes
+    /// [`RollbackState::Restored`] on rows a rollback did not touch.
+    pub fn apply_rollback_state(
+        &self,
+        rollback_id: RecordId,
+        table: Table,
+        ids: &[RecordId],
+        state: RollbackState,
     ) -> Result<usize, StoreError> {
         let Some(spec) = mirror_spec(table) else {
             return Ok(0);
@@ -187,7 +206,7 @@ impl SqliteStore {
         }
         let columns = spec.columns.join(", ");
         let placeholders = vec!["?"; ids.len()].join(", ");
-        let flag = i64::from(u8::from(rolled_back));
+        let flag = state.code();
         let target = ids.len() + 2;
         let tx = self.conn.unchecked_transaction()?;
         let copied = {
@@ -460,6 +479,79 @@ mod tests {
             .into_iter()
             .map(|row| row.rolled_back)
             .collect()
+    }
+
+    fn raw_flag(store: &SqliteStore, id: RecordId) -> i64 {
+        store
+            .conn
+            .query_row(
+                "SELECT rolled_back FROM block_logs WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn a_restore_marks_2_and_undo_flips_the_same_rows_back_to_live() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let ids = three_blocks(&mut store);
+
+        let restore = store.begin_rollback("Alice", "restore").unwrap();
+        assert_eq!(
+            store
+                .apply_rollback_state(restore, Table::Block, &ids[..2], RollbackState::Restored)
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            store
+                .apply_rollback_state(restore, Table::Block, &ids[..2], RollbackState::Restored)
+                .unwrap(),
+            0,
+            "a second restore pass over the same ids copies nothing"
+        );
+        assert_eq!(raw_flag(&store, ids[0]), 2);
+        assert_eq!(raw_flag(&store, ids[1]), 2);
+        assert_eq!(raw_flag(&store, ids[2]), 0);
+        assert_eq!(
+            store
+                .query_blocks(
+                    "minecraft:overworld",
+                    &Filter::default(),
+                    Order::OldestFirst,
+                    10,
+                    0,
+                )
+                .unwrap()
+                .iter()
+                .filter(|row| row.rolled_back)
+                .count(),
+            2,
+            "restored rows read as flagged while the third stays live"
+        );
+
+        assert_eq!(store.finish_undo(restore).unwrap(), 2);
+        for id in &ids[..2] {
+            assert_eq!(
+                raw_flag(&store, *id),
+                0,
+                "undo flips the live row back to 0"
+            );
+        }
+        assert!(
+            !store
+                .query_blocks(
+                    "minecraft:overworld",
+                    &Filter::default(),
+                    Order::OldestFirst,
+                    10,
+                    0,
+                )
+                .unwrap()
+                .iter()
+                .any(|row| row.rolled_back)
+        );
     }
 
     #[test]
