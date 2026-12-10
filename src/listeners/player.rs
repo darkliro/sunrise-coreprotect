@@ -4,18 +4,21 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use sunrise_plugin_sdk::events::player::{
-    AsyncChatEvent, InteractAction, PlayerDeathEvent, PlayerInteractEvent, PlayerJoinEvent,
+    AsyncChatEvent, InteractAction, PlayerCommandPreprocessEvent, PlayerDeathEvent,
+    PlayerDropItemEvent, PlayerInteractEntityEvent, PlayerInteractEvent, PlayerJoinEvent,
     PlayerQuitEvent,
 };
 use sunrise_plugin_sdk::prelude::*;
 
-use super::{block_at, block_material, player_name, player_place, position, toggles};
+use super::{
+    block_at, block_material, entity_snapshot, player_name, player_place, position, toggles,
+};
 use crate::config::CoreProtectConfig;
 use crate::inspect::{Click, DEFAULT_PAGE_SIZE, Face, Lookup, format_inspection, inspect_target};
 use crate::pipeline::LogPipeline;
 use crate::store::{BlockRow, ContainerRow};
 use crate::types::{
-    Action, BlockRecord, EntityRecord, LogEvent, MessageRecord, SessionRecord, unix_now,
+    Action, BlockRecord, EntityRecord, ItemRecord, LogEvent, MessageRecord, SessionRecord, unix_now,
 };
 
 const QUERY_WAIT: Duration = Duration::from_millis(100);
@@ -100,6 +103,68 @@ pub(crate) fn register(
             true,
             move |event, server| {
                 handle_interact(event, server, &pipeline, &inspector, &config);
+            },
+        );
+    }
+
+    {
+        let pipeline = Arc::clone(&pipeline);
+        let config = Arc::clone(&config);
+        ctx.subscribe_cancellable::<PlayerCommandPreprocessEvent>(
+            EventPriority::Monitor,
+            true,
+            move |event, server| {
+                if !toggles(&config).player_commands {
+                    return;
+                }
+                let user = player_name(server, event.player);
+                let (world, pos) = player_place(server, event.player);
+                let record =
+                    MessageRecord::new(user, world, pos, Action::Command, event.message.clone());
+                pipeline.log(LogEvent::Message(record));
+            },
+        );
+    }
+
+    {
+        let pipeline = Arc::clone(&pipeline);
+        let config = Arc::clone(&config);
+        ctx.subscribe_cancellable::<PlayerDropItemEvent>(
+            EventPriority::Monitor,
+            true,
+            move |event, server| {
+                let toggles = toggles(&config);
+                if !(toggles.item_transactions && toggles.item_drops) {
+                    return;
+                }
+                let user = player_name(server, event.player);
+                let (world, pos) = player_place(server, event.player);
+                let record = ItemRecord::new(
+                    user,
+                    world,
+                    pos,
+                    Action::ItemRemove,
+                    event.item.material.to_string(),
+                    -i64::from(event.item.amount),
+                );
+                pipeline.log(LogEvent::Item(record));
+            },
+        );
+    }
+
+    {
+        let pipeline = Arc::clone(&pipeline);
+        ctx.subscribe_cancellable::<PlayerInteractEntityEvent>(
+            EventPriority::Monitor,
+            true,
+            move |event, server| {
+                let Some((world, kind, pos, _)) = entity_snapshot(server, event.entity) else {
+                    return;
+                };
+                let user = player_name(server, event.player);
+                let mut record = BlockRecord::new(user, world.to_string(), pos, Action::Click);
+                record.new_mat = Some(kind);
+                pipeline.log(LogEvent::Block(record));
             },
         );
     }

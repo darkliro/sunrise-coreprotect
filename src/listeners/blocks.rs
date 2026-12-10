@@ -7,6 +7,8 @@ use sunrise_plugin_sdk::events::block::{
     BlockFromToEvent, BlockGrowEvent, BlockIgniteEvent, BlockPistonExtendEvent,
     BlockPistonRetractEvent, BlockPlaceEvent, BlockSpreadEvent, LeavesDecayEvent, SignChangeEvent,
 };
+use sunrise_plugin_sdk::events::player::{PlayerBucketEmptyEvent, PlayerBucketFillEvent};
+use sunrise_plugin_sdk::events::world::{PortalCreateEvent, PortalCreateReason};
 use sunrise_plugin_sdk::prelude::*;
 
 use super::{block_at, block_material, player_name, position, toggles};
@@ -377,6 +379,100 @@ pub(crate) fn register(
             },
         );
     }
+
+    {
+        let pipeline = Arc::clone(&pipeline);
+        let config = Arc::clone(&config);
+        ctx.subscribe_cancellable::<PlayerBucketEmptyEvent>(
+            EventPriority::Monitor,
+            true,
+            move |event, server| {
+                if !toggles(&config).buckets {
+                    return;
+                }
+                let target = adjacent(event.block, event.block_face);
+                let mut record = BlockRecord::new(
+                    player_name(server, event.player),
+                    event.world.to_string(),
+                    position(target),
+                    Action::BlockBucketEmpty,
+                );
+                record.old_mat =
+                    block_at(server, &event.world, target).map(|state| block_material(&state));
+                record.new_mat = Some(fluid_of(&event.bucket.material.to_string()));
+                pipeline.log(LogEvent::Block(record));
+            },
+        );
+    }
+
+    {
+        let pipeline = Arc::clone(&pipeline);
+        let config = Arc::clone(&config);
+        ctx.subscribe_cancellable::<PlayerBucketFillEvent>(
+            EventPriority::Monitor,
+            true,
+            move |event, server| {
+                if !toggles(&config).buckets {
+                    return;
+                }
+                let mut record = BlockRecord::new(
+                    player_name(server, event.player),
+                    event.world.to_string(),
+                    position(event.block),
+                    Action::BlockBucketFill,
+                );
+                record.old_mat =
+                    block_at(server, &event.world, event.block).map(|state| block_material(&state));
+                record.new_mat = Some(MaterialId::AIR.to_string());
+                pipeline.log(LogEvent::Block(record));
+            },
+        );
+    }
+
+    {
+        let pipeline = Arc::clone(&pipeline);
+        let config = Arc::clone(&config);
+        ctx.subscribe_cancellable::<PortalCreateEvent>(
+            EventPriority::Monitor,
+            true,
+            move |event, server| {
+                if !toggles(&config).portals {
+                    return;
+                }
+                let material = match event.reason {
+                    PortalCreateReason::EndPlatform => "minecraft:end_portal",
+                    _ => "minecraft:nether_portal",
+                };
+                for &pos in &event.blocks {
+                    let old =
+                        block_at(server, &event.world, pos).map(|state| block_material(&state));
+                    let mut record = BlockRecord::new(
+                        "#environment",
+                        event.world.to_string(),
+                        position(pos),
+                        Action::BlockPlace,
+                    );
+                    record.old_mat = old;
+                    record.new_mat = Some(material.to_owned());
+                    pipeline.log(LogEvent::Block(record));
+                }
+            },
+        );
+    }
+}
+
+/// The block a face click writes into.
+fn adjacent(pos: BlockPos, face: BlockFace) -> BlockPos {
+    let (dx, dy, dz) = face.offset();
+    BlockPos::new(pos.x + dx, pos.y + dy, pos.z + dz)
+}
+
+/// `minecraft:water_bucket` names the fluid `minecraft:water` it empties.
+fn fluid_of(bucket: &str) -> String {
+    bucket
+        .strip_suffix("_bucket")
+        .map(str::to_owned)
+        .unwrap_or_else(|| bucket.to_owned())
 }
 
 fn log_piston(

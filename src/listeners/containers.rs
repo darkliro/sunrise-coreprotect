@@ -4,12 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, RwLock};
 
 use sunrise_plugin_sdk::events::inventory::{
-    InventoryClickEvent, InventoryCloseEvent, InventoryOpenEvent,
+    CraftItemEvent, InventoryClickEvent, InventoryCloseEvent, InventoryOpenEvent,
 };
+use sunrise_plugin_sdk::events::player::PlayerArmorStandManipulateEvent;
 use sunrise_plugin_sdk::inventory::InventoryAction;
 use sunrise_plugin_sdk::prelude::*;
 
-use super::{player_name, position, toggles};
+use super::{entity_snapshot, player_name, player_place, position, toggles};
 use crate::config::CoreProtectConfig;
 use crate::pipeline::LogPipeline;
 use crate::types::{Action, ContainerRecord, LogEvent};
@@ -145,6 +146,78 @@ pub(crate) fn register(
                     amount,
                 );
                 pipeline.log(LogEvent::Container(record));
+            },
+        );
+    }
+
+    {
+        let pipeline = Arc::clone(&pipeline);
+        let config = Arc::clone(&config);
+        ctx.subscribe_cancellable::<CraftItemEvent>(
+            EventPriority::Monitor,
+            true,
+            move |event, server| {
+                if !toggles(&config).item_transactions {
+                    return;
+                }
+                let Some(result) = event.result.as_ref() else {
+                    return;
+                };
+                let user = player_name(server, event.player);
+                let (world, pos) = player_place(server, event.player);
+                let record = ContainerRecord::new(
+                    user,
+                    world,
+                    pos,
+                    Action::ContainerRemove,
+                    result.material.to_string(),
+                    -i64::from(result.amount),
+                );
+                pipeline.log(LogEvent::Container(record));
+            },
+        );
+    }
+
+    {
+        let pipeline = Arc::clone(&pipeline);
+        let config = Arc::clone(&config);
+        ctx.subscribe_cancellable::<PlayerArmorStandManipulateEvent>(
+            EventPriority::Monitor,
+            true,
+            move |event, server| {
+                if !toggles(&config).container_transactions {
+                    return;
+                }
+                let Some((world, _, pos, _)) = entity_snapshot(server, event.armor_stand) else {
+                    return;
+                };
+                let user = player_name(server, event.player);
+                if let Some(item) = event.player_item.as_ref().filter(|item| item.amount > 0) {
+                    let record = ContainerRecord::new(
+                        user.clone(),
+                        world.to_string(),
+                        pos,
+                        Action::ContainerAdd,
+                        item.material.to_string(),
+                        i64::from(item.amount),
+                    );
+                    pipeline.log(LogEvent::Container(record));
+                }
+                if let Some(item) = event
+                    .armor_stand_item
+                    .as_ref()
+                    .filter(|item| item.amount > 0)
+                {
+                    let record = ContainerRecord::new(
+                        user,
+                        world.to_string(),
+                        pos,
+                        Action::ContainerRemove,
+                        item.material.to_string(),
+                        -i64::from(item.amount),
+                    );
+                    pipeline.log(LogEvent::Container(record));
+                }
             },
         );
     }

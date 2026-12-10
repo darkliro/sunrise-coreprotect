@@ -9,7 +9,6 @@ description = "CoreProtect-compatible block logging, inspection and rollback eng
 sunrise-plugin-sdk = { path = "../sunrise-plugin-sdk", version = "3.6.0" }
 rusqlite = { version = "0.41", default-features = false, features = ["bundled", "cache"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1.0.151"
 toml = "1.1"
 
 [lints.clippy]

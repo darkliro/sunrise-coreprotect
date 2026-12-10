@@ -56,6 +56,32 @@ pub(crate) fn player_place(server: &mut dyn ServerContext, player: PlayerId) -> 
     place.unwrap_or_default()
 }
 
+/// The online player standing on `pos` in `world`, if any.
+///
+/// Entity-first events (damage, pickups, food) carry only an `EntityId`; this resolves the
+/// player actor so those rows are attributed to a name instead of a bare `#entity`.
+pub(crate) fn player_at(
+    server: &mut dyn ServerContext,
+    world: &WorldId,
+    pos: BlockPos,
+) -> Option<PlayerId> {
+    let mut found = None;
+    for id in server.online_player_ids() {
+        server.with_player(id, &mut |view| {
+            if found.is_none() {
+                let location = view.location();
+                if location.world == *world && location_position(&location) == position(pos) {
+                    found = Some(id);
+                }
+            }
+        });
+        if found.is_some() {
+            break;
+        }
+    }
+    found
+}
+
 /// One entity's world, kind, position and host-native persistent data.
 pub(crate) fn entity_snapshot(
     server: &mut dyn ServerContext,

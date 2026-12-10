@@ -1,4 +1,5 @@
-//! `/co` command routing: 16 CP 22.4 subcommands wired to [`CoreProtectService`].
+//! `/co` command routing: the 15 CoreProtect 22.4 subcommands plus the
+//! `network-debug` extension, all wired to [`CoreProtectService`].
 //!
 //! The pure engine owns the SQL and plans; this module only parses the line, checks the
 //! moderator level, and turns the result into chat lines. World writes for a rollback live in
@@ -563,15 +564,27 @@ fn change(
             return CommandResult::Error(error.to_string());
         }
     };
-    let containers = service
-        .containers(&world, filter.clone(), limit, 0)
-        .unwrap_or_default();
-    let entities = service
-        .entities(&world, filter.clone(), limit, 0)
-        .unwrap_or_default();
-    let items = service
-        .items(&world, filter, order, limit, 0)
-        .unwrap_or_default();
+    let containers = match service.containers(&world, filter.clone(), limit, 0) {
+        Ok(rows) => rows,
+        Err(error) => {
+            reply(sink, &format!("Query failed: {error}"));
+            return CommandResult::Error(error.to_string());
+        }
+    };
+    let entities = match service.entities(&world, filter.clone(), limit, 0) {
+        Ok(rows) => rows,
+        Err(error) => {
+            reply(sink, &format!("Query failed: {error}"));
+            return CommandResult::Error(error.to_string());
+        }
+    };
+    let items = match service.items(&world, filter, order, limit, 0) {
+        Ok(rows) => rows,
+        Err(error) => {
+            reply(sink, &format!("Query failed: {error}"));
+            return CommandResult::Error(error.to_string());
+        }
+    };
     let pending = PendingRollback {
         player: actor.name().to_owned(),
         direction,

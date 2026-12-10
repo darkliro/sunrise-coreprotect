@@ -8,18 +8,27 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use sunrise_coreprotect::query::{Filter, Order};
 use sunrise_coreprotect::sdk_plugin::{CoreProtectPlugin, CoreProtectService, PLUGIN_NAME};
 use sunrise_plugin_sdk::actor::{CommandActor, VecMessageSink};
 use sunrise_plugin_sdk::block_data::BlockFace;
-use sunrise_plugin_sdk::entity::{EntityId, EquipmentSlot};
+use sunrise_plugin_sdk::entity::{EntityId, EquipmentSlot, SpawnReason};
 use sunrise_plugin_sdk::error::SdkResult;
 use sunrise_plugin_sdk::event::{Cancellable, dispatch_event};
 use sunrise_plugin_sdk::events::block::{BlockBreakEvent, BlockPlaceEvent};
-use sunrise_plugin_sdk::events::entity::EntityDeathEvent;
-use sunrise_plugin_sdk::events::inventory::{
-    InventoryClickEvent, InventoryCloseEvent, InventoryOpenEvent,
+use sunrise_plugin_sdk::events::entity::{
+    CreatureSpawnEvent, EntityDeathEvent, EntityPickupItemEvent, FoodLevelChangeEvent,
+    ProjectileLaunchEvent,
 };
-use sunrise_plugin_sdk::events::player::{InteractAction, PlayerInteractEvent};
+use sunrise_plugin_sdk::events::inventory::{
+    CraftItemEvent, InventoryClickEvent, InventoryCloseEvent, InventoryOpenEvent,
+};
+use sunrise_plugin_sdk::events::misc::{HangingBreakCause, HangingBreakEvent, HangingPlaceEvent};
+use sunrise_plugin_sdk::events::player::{
+    InteractAction, PlayerBucketEmptyEvent, PlayerBucketFillEvent, PlayerCommandPreprocessEvent,
+    PlayerDropItemEvent, PlayerInteractEntityEvent, PlayerInteractEvent,
+};
+use sunrise_plugin_sdk::events::world::{PortalCreateEvent, PortalCreateReason};
 use sunrise_plugin_sdk::identity::{InventoryId, PlayerId, PlayerRef, WorldId};
 use sunrise_plugin_sdk::inventory::{
     ClickType, Inventory, InventoryAction, InventoryHolder, InventoryKind, InventorySection,
@@ -31,8 +40,10 @@ use sunrise_plugin_sdk::pdc::NamespacedKey;
 use sunrise_plugin_sdk::player::MockPlayer;
 use sunrise_plugin_sdk::plugin::CommandResult;
 use sunrise_plugin_sdk::prelude::*;
-use sunrise_plugin_sdk::spatial::{BlockPos, Location};
+use sunrise_plugin_sdk::spatial::{BlockPos, Location, Vec3};
 use sunrise_plugin_sdk::world::{BlockState, MockWorld};
+
+use sunrise_coreprotect::types::{Action, Position};
 
 struct TempDir {
     path: PathBuf,
@@ -576,6 +587,307 @@ fn preview_can_be_cancelled_or_applied() -> SdkResult<()> {
         "{messages:?}"
     );
     assert_eq!(rig.block(pos).material, MaterialId::AIR);
+
+    rig.teardown()
+}
+
+#[test]
+fn new_listener_families_log_rows() -> SdkResult<()> {
+    let mut rig = Rig::new("new-listeners")?;
+    let world = rig.world.clone();
+    let player = rig.player;
+    let diamond = MaterialId::parse("minecraft:diamond")?;
+    let water_bucket = ItemStack::new(MaterialId::parse("minecraft:water_bucket")?, 1)?;
+
+    let mut empty = PlayerBucketEmptyEvent {
+        player,
+        world: world.clone(),
+        block: BlockPos::new(0, 64, 0),
+        block_face: BlockFace::Up,
+        bucket: water_bucket.clone(),
+        item_stack: None,
+        hand: EquipmentSlot::Hand,
+        cancelled: false,
+    };
+    dispatch_event(&mut rig.host, &mut empty)?;
+
+    let mut fill = PlayerBucketFillEvent {
+        player,
+        world: world.clone(),
+        block: BlockPos::new(1, 64, 0),
+        block_face: BlockFace::Up,
+        bucket: water_bucket,
+        item_stack: None,
+        hand: EquipmentSlot::Hand,
+        cancelled: false,
+    };
+    dispatch_event(&mut rig.host, &mut fill)?;
+
+    let mut portal = PortalCreateEvent::new(
+        world.clone(),
+        vec![BlockPos::new(2, 64, 0)],
+        PortalCreateReason::Fire,
+        None,
+    );
+    dispatch_event(&mut rig.host, &mut portal)?;
+
+    let mut command = PlayerCommandPreprocessEvent {
+        player,
+        message: "/home".to_owned(),
+        cancelled: false,
+    };
+    dispatch_event(&mut rig.host, &mut command)?;
+
+    let mut drop = PlayerDropItemEvent {
+        player,
+        item: ItemStack::new(diamond.clone(), 2)?,
+        cancelled: false,
+    };
+    dispatch_event(&mut rig.host, &mut drop)?;
+
+    let mut craft = CraftItemEvent {
+        player,
+        recipe_key: NamespacedKey::minecraft("iron_sword")?,
+        result: Some(ItemStack::new(
+            MaterialId::parse("minecraft:iron_sword")?,
+            1,
+        )?),
+        click: ClickType::Left,
+        action: InventoryAction::PickupAll,
+        cancelled: false,
+    };
+    dispatch_event(&mut rig.host, &mut craft)?;
+
+    let zombie = NamespacedKey::minecraft("zombie")?;
+    let spawned = rig.spawn_with_data("minecraft:zombie", BlockPos::new(5, 64, 0), Vec::new())?;
+    let mut creature = CreatureSpawnEvent {
+        entity_id: spawned,
+        entity_type: zombie.clone(),
+        location: Location::at(world.clone(), 5.5, 64.0, 0.5),
+        spawn_reason: SpawnReason::Natural,
+        cancelled: false,
+    };
+    dispatch_event(&mut rig.host, &mut creature)?;
+
+    let painting =
+        rig.spawn_with_data("minecraft:painting", BlockPos::new(6, 64, 0), Vec::new())?;
+    let mut place = HangingPlaceEvent::new(
+        painting,
+        Some(player),
+        BlockPos::new(6, 64, 0),
+        world.clone(),
+    );
+    dispatch_event(&mut rig.host, &mut place)?;
+
+    let broken_painting =
+        rig.spawn_with_data("minecraft:painting", BlockPos::new(7, 64, 0), Vec::new())?;
+    let mut hanging_break = HangingBreakEvent::new(
+        broken_painting,
+        Location::at(world.clone(), 7.5, 64.0, 0.5),
+        HangingBreakCause::Default,
+        None,
+    );
+    dispatch_event(&mut rig.host, &mut hanging_break)?;
+
+    let arrow = rig.spawn_with_data("minecraft:arrow", BlockPos::new(9, 64, 0), Vec::new())?;
+    let mut launch = ProjectileLaunchEvent {
+        entity_id: arrow,
+        shooter: None,
+        velocity: Vec3::new(0.0, 0.5, 1.0),
+        cancelled: false,
+    };
+    dispatch_event(&mut rig.host, &mut launch)?;
+
+    let item_entity =
+        rig.spawn_with_data("minecraft:item", BlockPos::new(10, 64, 0), Vec::new())?;
+    let mut pickup = EntityPickupItemEvent {
+        entity_id: EntityId::new(999_999),
+        item_entity_id: item_entity,
+        item: ItemStack::new(diamond.clone(), 1)?,
+        remaining: 0,
+        cancelled: false,
+    };
+    dispatch_event(&mut rig.host, &mut pickup)?;
+
+    // A player-shaped entity on Steve's block lets the food listener resolve Steve by position.
+    let player_entity =
+        rig.spawn_with_data("minecraft:player", BlockPos::new(8, 64, 8), Vec::new())?;
+    let mut food = FoodLevelChangeEvent {
+        entity_id: player_entity,
+        food_level: 20,
+        item: Some(ItemStack::new(MaterialId::parse("minecraft:bread")?, 1)?),
+        cancelled: false,
+    };
+    dispatch_event(&mut rig.host, &mut food)?;
+
+    let mut interact = PlayerInteractEntityEvent {
+        player,
+        entity: spawned,
+        hand: EquipmentSlot::Hand,
+        cancelled: false,
+    };
+    dispatch_event(&mut rig.host, &mut interact)?;
+
+    rig.flush();
+
+    let world_name = world.to_string();
+    let blocks = rig
+        .service
+        .blocks(&world_name, Filter::default(), Order::NewestFirst, 100, 0)
+        .expect("read block rows");
+    let block = |pos: BlockPos, action: Action| {
+        blocks
+            .iter()
+            .find(|row| row.pos == Position::new(pos.x, pos.y, pos.z) && row.action == action)
+    };
+
+    let empty_row = block(BlockPos::new(0, 65, 0), Action::BlockBucketEmpty)
+        .expect("bucket empty row at the face target");
+    assert_eq!(empty_row.new_mat.as_deref(), Some("minecraft:water"));
+    assert!(block(BlockPos::new(1, 64, 0), Action::BlockBucketFill).is_some());
+    let portal_row = block(BlockPos::new(2, 64, 0), Action::BlockPlace).expect("portal row");
+    assert_eq!(
+        portal_row.new_mat.as_deref(),
+        Some("minecraft:nether_portal")
+    );
+    assert!(block(BlockPos::new(6, 64, 0), Action::BlockPlace).is_some());
+    let broken = block(BlockPos::new(7, 64, 0), Action::BlockBreak).expect("hanging break row");
+    assert_eq!(broken.old_mat.as_deref(), Some("minecraft:painting"));
+    let click = block(BlockPos::new(5, 64, 0), Action::Click).expect("entity click row");
+    assert_eq!(click.new_mat.as_deref(), Some("minecraft:zombie"));
+
+    let containers = rig
+        .service
+        .containers(&world_name, Filter::default(), 100, 0)
+        .expect("read container rows");
+    assert!(containers.iter().any(|row| {
+        row.action == Action::ContainerRemove
+            && row.material == "minecraft:iron_sword"
+            && row.amount == -1
+    }));
+
+    let entities = rig
+        .service
+        .entities(&world_name, Filter::default(), 100, 0)
+        .expect("read entity rows");
+    assert!(
+        entities.iter().any(|row| {
+            row.action == Action::EntitySpawn && row.entity_type == "minecraft:zombie"
+        })
+    );
+    assert!(
+        entities.iter().any(|row| {
+            row.action == Action::EntitySpawn && row.entity_type == "minecraft:arrow"
+        })
+    );
+
+    let items = rig
+        .service
+        .items(&world_name, Filter::default(), Order::NewestFirst, 100, 0)
+        .expect("read item rows");
+    assert!(
+        items
+            .iter()
+            .any(|row| row.material == "minecraft:diamond" && row.amount == -2)
+    );
+    assert!(
+        items
+            .iter()
+            .any(|row| row.material == "minecraft:diamond" && row.amount == 1)
+    );
+    assert!(
+        items.iter().any(|row| row.material == "minecraft:bread"
+            && row.amount == -1
+            && row.user == "Steve")
+    );
+
+    let messages = rig
+        .service
+        .messages(&world_name, Filter::default(), Order::NewestFirst, 100, 0)
+        .expect("read message rows");
+    assert!(
+        messages
+            .iter()
+            .any(|row| row.action == Action::Command && row.message == "/home")
+    );
+
+    rig.teardown()
+}
+
+#[test]
+fn new_listener_toggles_silence_their_families() -> SdkResult<()> {
+    let mut rig = Rig::new("new-listener-toggles")?;
+    let world = rig.world.clone();
+    let player = rig.player;
+    {
+        let handle = rig.service.config_handle();
+        let mut config = handle.write().expect("config lock");
+        config.logging.buckets = false;
+        config.logging.item_drops = false;
+    }
+
+    let water_bucket = ItemStack::new(MaterialId::parse("minecraft:water_bucket")?, 1)?;
+    let mut empty = PlayerBucketEmptyEvent {
+        player,
+        world: world.clone(),
+        block: BlockPos::new(0, 64, 0),
+        block_face: BlockFace::Up,
+        bucket: water_bucket,
+        item_stack: None,
+        hand: EquipmentSlot::Hand,
+        cancelled: false,
+    };
+    dispatch_event(&mut rig.host, &mut empty)?;
+    let mut drop = PlayerDropItemEvent {
+        player,
+        item: ItemStack::new(MaterialId::parse("minecraft:diamond")?, 2)?,
+        cancelled: false,
+    };
+    dispatch_event(&mut rig.host, &mut drop)?;
+    rig.flush();
+
+    let blocks = rig
+        .service
+        .block_at(world.as_ref(), Position::new(0, 65, 0), 10, 0)
+        .expect("read block rows");
+    assert!(blocks.is_empty(), "bucket toggle did not silence the row");
+    let items = rig
+        .service
+        .items(world.as_ref(), Filter::default(), Order::NewestFirst, 10, 0)
+        .expect("read item rows");
+    assert!(items.is_empty(), "item-drop toggle did not silence the row");
+
+    rig.teardown()
+}
+
+#[test]
+fn rollback_query_errors_are_reported_instead_of_partially_rolled_back() -> SdkResult<()> {
+    let mut rig = Rig::new("rollback-error")?;
+    let pos = BlockPos::new(60, 64, 60);
+    rig.set_block(pos, stone_state());
+    let mut place = place_event(&rig.world, pos, rig.player);
+    dispatch_event(&mut rig.host, &mut place)?;
+    rig.flush();
+
+    // Break one table behind the engine's back: the blocks query still works, the container
+    // query fails, and the command must refuse the whole rollback.
+    let database = rig.service.database().to_path_buf();
+    let connection = rusqlite::Connection::open(&database).expect("open database");
+    connection
+        .execute_batch("DROP TABLE container_logs")
+        .expect("drop container_logs");
+    drop(connection);
+
+    let (result, messages) = rig.dispatch("/co rollback").expect("dispatch command");
+    assert!(
+        matches!(result, CommandResult::Error(_)),
+        "rollback succeeded on a broken database: {result:?} {messages:?}"
+    );
+    assert_eq!(
+        rig.block(pos).material,
+        stone(),
+        "partial rollback wrote the world"
+    );
 
     rig.teardown()
 }

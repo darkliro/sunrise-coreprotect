@@ -86,11 +86,35 @@ impl Levels {
 }
 
 /// The index of `node` in [`Node::ALL`].
+///
+/// This is a plain match rather than a search so the compiler refuses a new `Node` variant
+/// until its slot is assigned, and so no production path can panic.
 fn slot(node: Node) -> usize {
-    Node::ALL
-        .iter()
-        .position(|candidate| *candidate == node)
-        .expect("every Node variant is listed in Node::ALL")
+    match node {
+        Node::Help => 0,
+        Node::Inspect => 1,
+        Node::Lookup => 2,
+        Node::Near => 3,
+        Node::Rollback => 4,
+        Node::Restore => 5,
+        Node::Purge => 6,
+        Node::Reload => 7,
+        Node::Status => 8,
+        Node::Consumer => 9,
+        Node::Give => 10,
+        Node::Block => 11,
+        Node::Chat => 12,
+        Node::Command => 13,
+        Node::Sign => 14,
+        Node::Click => 15,
+        Node::Container => 16,
+        Node::Inventory => 17,
+        Node::Item => 18,
+        Node::Kill => 19,
+        Node::Spawn => 20,
+        Node::Session => 21,
+        Node::Username => 22,
+    }
 }
 
 /// Whether `node` is one of the lookup families, which inherit `lookup` when unset.
@@ -338,6 +362,13 @@ mod tests {
 
     fn parse_table(toml: &str) -> PermissionTable {
         toml::from_str(toml).unwrap()
+    }
+
+    #[test]
+    fn every_node_maps_to_its_own_all_slot() {
+        for (index, node) in Node::ALL.iter().enumerate() {
+            assert_eq!(slot(*node), index, "{node:?} is in the wrong slot");
+        }
     }
 
     #[test]

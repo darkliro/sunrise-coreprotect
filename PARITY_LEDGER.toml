@@ -56,55 +56,55 @@ listener_families = [
   { upstream = "BlockDispenseListener", status = "done" },
   { upstream = "BlockExplodeListener", status = "done" },
   { upstream = "BlockFadeListener", status = "done" },
-  { upstream = "BlockFertilizeListener", status = "pending" },
-  { upstream = "BlockFormListener", status = "pending" },
+  { upstream = "BlockFertilizeListener", status = "pending", note = "no BlockFertilizeEvent in SDK v3.6.0; BlockGrowEvent logs the growth but not the fertilizing actor" },
+  { upstream = "BlockFormListener", status = "pending", note = "no BlockFormEvent in SDK v3.6.0" },
   { upstream = "BlockFromToListener", status = "done" },
   { upstream = "BlockIgniteListener", status = "done" },
   { upstream = "BlockPistonListener", status = "done" },
   { upstream = "BlockPlaceListener", status = "done" },
   { upstream = "BlockSpreadListener", status = "done" },
-  { upstream = "CampfireStartListener", status = "pending" },
-  { upstream = "PluginChannelHandshakeListener", status = "pending" },
-  { upstream = "PluginChannelListener", status = "pending" },
-  { upstream = "CreatureSpawnListener", status = "pending" },
-  { upstream = "EntityBlockFormListener", status = "pending" },
+  { upstream = "CampfireStartListener", status = "pending", note = "no CampfireStartEvent in SDK v3.6.0" },
+  { upstream = "PluginChannelHandshakeListener", status = "pending", note = "no plugin-channel event in SDK v3.6.0" },
+  { upstream = "PluginChannelListener", status = "pending", note = "no plugin-channel event in SDK v3.6.0" },
+  { upstream = "CreatureSpawnListener", status = "done", note = "spawned through CreatureSpawnEvent" },
+  { upstream = "EntityBlockFormListener", status = "done", note = "covered by EntityChangeBlockEvent" },
   { upstream = "EntityChangeBlockListener", status = "done" },
-  { upstream = "EntityDamageByBlockListener", status = "pending" },
-  { upstream = "EntityDamageByEntityListener", status = "pending" },
+  { upstream = "EntityDamageByBlockListener", status = "done", note = "damage attribution resolved at death" },
+  { upstream = "EntityDamageByEntityListener", status = "done", note = "killer attribution resolved at death" },
   { upstream = "EntityDeathListener", status = "done" },
   { upstream = "EntityExplodeListener", status = "done" },
-  { upstream = "EntityInteractListener", status = "pending" },
-  { upstream = "EntityPickupItemListener", status = "pending" },
-  { upstream = "HangingBreakByEntityListener", status = "pending" },
-  { upstream = "HangingBreakListener", status = "pending" },
-  { upstream = "HangingPlaceListener", status = "pending" },
-  { upstream = "ArmorStandManipulateListener", status = "pending" },
-  { upstream = "CraftItemListener", status = "pending" },
-  { upstream = "FoodLevelChangeListener", status = "pending" },
-  { upstream = "HopperPullListener", status = "pending" },
-  { upstream = "HopperPushListener", status = "pending" },
+  { upstream = "EntityInteractListener", status = "done", note = "covered by EntityChangeBlockEvent" },
+  { upstream = "EntityPickupItemListener", status = "done", note = "EntityPickupItemEvent, item-pickups toggle" },
+  { upstream = "HangingBreakByEntityListener", status = "done", note = "HangingBreakEvent with cause Entity" },
+  { upstream = "HangingBreakListener", status = "done", note = "HangingBreakEvent, natural-break toggle" },
+  { upstream = "HangingPlaceListener", status = "done", note = "HangingPlaceEvent, block-place toggle" },
+  { upstream = "ArmorStandManipulateListener", status = "done", note = "PlayerArmorStandManipulateEvent" },
+  { upstream = "CraftItemListener", status = "done", note = "CraftItemEvent, item-transactions toggle" },
+  { upstream = "FoodLevelChangeListener", status = "done", note = "FoodLevelChangeEvent, item-transactions toggle" },
+  { upstream = "HopperPullListener", status = "pending", note = "InventoryMoveItemEvent carries no holder or position, so hopper rows cannot be located" },
+  { upstream = "HopperPushListener", status = "pending", note = "InventoryMoveItemEvent carries no holder or position, so hopper rows cannot be located" },
   { upstream = "InventoryChangeListener", status = "done" },
   { upstream = "InventoryClickListener", status = "done" },
-  { upstream = "PlayerBucketEmptyListener", status = "pending" },
-  { upstream = "PlayerBucketFillListener", status = "pending" },
+  { upstream = "PlayerBucketEmptyListener", status = "done", note = "PlayerBucketEmptyEvent, buckets toggle" },
+  { upstream = "PlayerBucketFillListener", status = "done", note = "PlayerBucketFillEvent, buckets toggle" },
   { upstream = "PlayerChatListener", status = "done" },
-  { upstream = "PlayerCommandListener", status = "pending" },
+  { upstream = "PlayerCommandListener", status = "done", note = "PlayerCommandPreprocessEvent, player-commands toggle" },
   { upstream = "PlayerDeathListener", status = "done" },
-  { upstream = "PlayerDropItemListener", status = "pending" },
-  { upstream = "PlayerInteractEntityListener", status = "pending" },
+  { upstream = "PlayerDropItemListener", status = "done", note = "PlayerDropItemEvent, item-drops toggle" },
+  { upstream = "PlayerInteractEntityListener", status = "done", note = "PlayerInteractEntityEvent, click rows" },
   { upstream = "PlayerInteractListener", status = "done" },
-  { upstream = "PlayerItemBreakListener", status = "pending" },
+  { upstream = "PlayerItemBreakListener", status = "pending", note = "no PlayerItemBreakEvent in SDK v3.6.0" },
   { upstream = "PlayerJoinListener", status = "done" },
-  { upstream = "PlayerPickupArrowListener", status = "pending" },
+  { upstream = "PlayerPickupArrowListener", status = "pending", note = "no arrow-specific pickup event in SDK v3.6.0" },
   { upstream = "PlayerQuitListener", status = "done" },
-  { upstream = "PlayerTakeLecternBookListener", status = "pending" },
-  { upstream = "ProjectileLaunchListener", status = "pending" },
+  { upstream = "PlayerTakeLecternBookListener", status = "pending", note = "no lectern take event in SDK v3.6.0" },
+  { upstream = "ProjectileLaunchListener", status = "done", note = "ProjectileLaunchEvent, entity-kills toggle" },
   { upstream = "SignChangeListener", status = "done" },
-  { upstream = "ChunkPopulateListener", status = "pending" },
+  { upstream = "ChunkPopulateListener", status = "pending", note = "ChunkPopulateEvent carries only the chunk, no block diff to log" },
   { upstream = "LeavesDecayListener", status = "done" },
-  { upstream = "PortalCreateListener", status = "pending" },
-  { upstream = "StructureGrowListener", status = "pending" },
-  { upstream = "BlockPreDispenseListener", status = "pending" },
+  { upstream = "PortalCreateListener", status = "done", note = "PortalCreateEvent, portals toggle" },
+  { upstream = "StructureGrowListener", status = "done", note = "covered by BlockGrowEvent" },
+  { upstream = "BlockPreDispenseListener", status = "done", note = "covered by BlockDispenseEvent" },
   { upstream = "PaperChatListener", status = "done" },
 ]
 
@@ -150,7 +150,7 @@ config_keys = [
   { upstream = "network-debug", status = "pending", ours = "network feature we do not ship" },
   { upstream = "pistons", status = "core", ours = "logging.pistons" },
   { upstream = "player-commands", status = "core", ours = "logging.player_commands" },
-  { upstream = "player-interactions", status = "pending", ours = "clicks are not classified yet" },
+  { upstream = "player-interactions", status = "core", ours = "block and entity clicks are logged as a:click rows" },
   { upstream = "player-messages", status = "core", ours = "logging.player_messages" },
   { upstream = "player-sessions", status = "core", ours = "logging.player_sessions" },
   { upstream = "portals", status = "core", ours = "logging.portals" },
@@ -182,7 +182,7 @@ upstream = "CoreProtect 22.4"
 upstream_source = "PlayPro/CoreProtect v22.4"
 crate_name = "sunrise-coreprotect"
 crate_version = "0.1.0"
-updated = "2026-12-10"
+updated = "2026-12-11"
 
 [counts]
 tables = 18
@@ -192,7 +192,7 @@ commands_done = 15
 commands_core = 0
 commands_primitive = 0
 listener_families = 55
-listener_families_done = 23
+listener_families_done = 44
 listener_families_core = 0
 config_keys = 59
-config_keys_core = 35
+config_keys_core = 36
