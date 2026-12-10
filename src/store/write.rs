@@ -1,0 +1,797 @@
+//! Opening the database, interning names and writing batches.
+
+use std::path::Path;
+use std::time::Duration;
+
+use rusqlite::types::Value;
+use rusqlite::{Connection, params, params_from_iter};
+
+use super::super::types::{
+    Action, LogEvent, MaterialId, Position, RecordId, Timestamp, UserId, WorldId,
+};
+use super::{SqliteStore, StoreError, StoreOptions, lock, migrate};
+use crate::intern::Interner;
+
+enum Resolved {
+    Block {
+        timestamp: Timestamp,
+        user: UserId,
+        world: WorldId,
+        pos: Position,
+        action: Action,
+        old_mat: Option<MaterialId>,
+        old_nbt: Option<String>,
+        new_mat: Option<MaterialId>,
+        new_nbt: Option<String>,
+    },
+    Container {
+        timestamp: Timestamp,
+        user: UserId,
+        world: WorldId,
+        pos: Position,
+        action: Action,
+        material: MaterialId,
+        amount: i64,
+        item_nbt: Option<String>,
+    },
+    Entity {
+        timestamp: Timestamp,
+        user: UserId,
+        world: WorldId,
+        pos: Position,
+        action: Action,
+        entity_type: String,
+        entity_nbt: Option<String>,
+    },
+    Message {
+        timestamp: Timestamp,
+        user: UserId,
+        world: WorldId,
+        pos: Position,
+        action: Action,
+        message: String,
+    },
+    Item {
+        timestamp: Timestamp,
+        user: UserId,
+        world: WorldId,
+        pos: Position,
+        action: Action,
+        material: MaterialId,
+        amount: i64,
+        item_nbt: Option<String>,
+    },
+    Session {
+        timestamp: Timestamp,
+        user: UserId,
+        action: Action,
+    },
+    Username {
+        timestamp: Timestamp,
+        user: UserId,
+        old_name: String,
+        new_name: String,
+    },
+}
+
+impl SqliteStore {
+    /// Open `path` with [`StoreOptions::default`]: WAL, the lock row and a five-minute checkpoint.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Self::open_with(path, StoreOptions::default())
+    }
+
+    /// Open `path`, stamp the schema version, switch the journal mode and take the lock row.
+    pub fn open_with(path: impl AsRef<Path>, options: StoreOptions) -> Result<Self, StoreError> {
+        let conn = Connection::open(path)?;
+        Self::from_connection(conn, options)
+    }
+
+    /// An in-memory store for tests and for a server that runs without a world root. No journal
+    /// switch and no lock row: the database does not outlive the process.
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        let conn = Connection::open_in_memory()?;
+        Self::from_connection(
+            conn,
+            StoreOptions {
+                wal: false,
+                database_lock: false,
+                checkpoint_seconds: 0,
+            },
+        )
+    }
+
+    fn from_connection(conn: Connection, options: StoreOptions) -> Result<Self, StoreError> {
+        conn.busy_timeout(Duration::from_secs(5))?;
+        // Migration first: it owns the transaction that stamps the version, and it works in either
+        // journal mode (a fresh file is in `delete` until the switch below).
+        migrate::migrate(&conn)?;
+        if options.wal {
+            let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+            if !mode.eq_ignore_ascii_case("wal") {
+                return Err(StoreError::JournalMode(mode));
+            }
+        }
+        conn.execute_batch(
+            "PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;",
+        )?;
+        if options.database_lock {
+            lock::acquire(&conn)?;
+        }
+        let store = Self {
+            conn,
+            interner: Interner::new(),
+            owns_lock: options.database_lock,
+            checkpoint_interval: (options.checkpoint_seconds > 0)
+                .then_some(Duration::from_secs(u64::from(options.checkpoint_seconds))),
+        };
+        // On failure the store is dropped, which releases a lock it just took.
+        store.load_interner()?;
+        Ok(store)
+    }
+
+    /// Truncate the write-ahead log. The worker calls this on its maintenance timer, never the
+    /// tick thread: it owns the connection.
+    pub fn checkpoint(&self) -> Result<(), StoreError> {
+        self.conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        Ok(())
+    }
+
+    /// How often the worker should call [`Self::checkpoint`]; `None` when disabled.
+    pub fn checkpoint_interval(&self) -> Option<Duration> {
+        self.checkpoint_interval
+    }
+
+    fn load_interner(&self) -> Result<(), StoreError> {
+        let mut next = 1u64;
+        {
+            let mut statement = self.conn.prepare("SELECT id, name FROM users")?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let raw: i64 = row.get(0)?;
+                let id = u32::try_from(raw).map_err(|_| StoreError::Corrupt("users.id"))?;
+                let name: String = row.get(1)?;
+                self.interner.insert_user(id, name);
+                next = next.max(u64::from(id) + 1);
+            }
+        }
+        self.interner.set_user_next(next);
+
+        let mut next = 1u64;
+        {
+            let mut statement = self.conn.prepare("SELECT id, name FROM materials")?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let raw: i64 = row.get(0)?;
+                let id = u16::try_from(raw).map_err(|_| StoreError::Corrupt("materials.id"))?;
+                let name: String = row.get(1)?;
+                self.interner.insert_material(id, name);
+                next = next.max(u64::from(id) + 1);
+            }
+        }
+        self.interner.set_material_next(next);
+
+        let mut next = 1u64;
+        {
+            let mut statement = self.conn.prepare("SELECT id, name FROM worlds")?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let raw: i64 = row.get(0)?;
+                let id = u8::try_from(raw).map_err(|_| StoreError::Corrupt("worlds.id"))?;
+                let name: String = row.get(1)?;
+                self.interner.insert_world(id, name);
+                next = next.max(u64::from(id) + 1);
+            }
+        }
+        self.interner.set_world_next(next);
+        Ok(())
+    }
+
+    pub(super) fn user_id(&self, name: &str) -> Result<UserId, StoreError> {
+        if let Some(id) = self.interner.user(name) {
+            return Ok(id);
+        }
+        let id = self.interner.assign_user(name)?;
+        self.conn.execute(
+            "INSERT OR IGNORE INTO users (id, name) VALUES (?1, ?2)",
+            params![i64::from(id), name],
+        )?;
+        Ok(id)
+    }
+
+    fn material_id(&self, name: Option<&str>) -> Result<Option<MaterialId>, StoreError> {
+        let Some(name) = name else {
+            return Ok(None);
+        };
+        if let Some(id) = self.interner.material(name) {
+            return Ok(Some(id));
+        }
+        let id = self.interner.assign_material(name)?;
+        self.conn.execute(
+            "INSERT OR IGNORE INTO materials (id, name) VALUES (?1, ?2)",
+            params![i64::from(id), name],
+        )?;
+        Ok(Some(id))
+    }
+
+    fn world_id(&self, name: &str) -> Result<WorldId, StoreError> {
+        if let Some(id) = self.interner.world(name) {
+            return Ok(id);
+        }
+        let id = self.interner.assign_world(name)?;
+        self.conn.execute(
+            "INSERT OR IGNORE INTO worlds (id, name) VALUES (?1, ?2)",
+            params![i64::from(id), name],
+        )?;
+        Ok(id)
+    }
+
+    fn resolve(&self, event: &LogEvent) -> Result<Resolved, StoreError> {
+        match event {
+            LogEvent::Block(record) => Ok(Resolved::Block {
+                timestamp: record.timestamp,
+                user: self.user_id(&record.user)?,
+                world: self.world_id(&record.world)?,
+                pos: record.pos,
+                action: record.action,
+                old_mat: self.material_id(record.old_mat.as_deref())?,
+                old_nbt: record.old_nbt.clone(),
+                new_mat: self.material_id(record.new_mat.as_deref())?,
+                new_nbt: record.new_nbt.clone(),
+            }),
+            LogEvent::Container(record) => Ok(Resolved::Container {
+                timestamp: record.timestamp,
+                user: self.user_id(&record.user)?,
+                world: self.world_id(&record.world)?,
+                pos: record.pos,
+                action: record.action,
+                material: self
+                    .material_id(Some(&record.material))?
+                    .ok_or(StoreError::Corrupt("a container row without a material"))?,
+                amount: record.amount,
+                item_nbt: record.item_nbt.clone(),
+            }),
+            LogEvent::Entity(record) => Ok(Resolved::Entity {
+                timestamp: record.timestamp,
+                user: self.user_id(&record.user)?,
+                world: self.world_id(&record.world)?,
+                pos: record.pos,
+                action: record.action,
+                entity_type: record.entity_type.clone(),
+                entity_nbt: record.entity_nbt.clone(),
+            }),
+            LogEvent::Message(record) => Ok(Resolved::Message {
+                timestamp: record.timestamp,
+                user: self.user_id(&record.user)?,
+                world: self.world_id(&record.world)?,
+                pos: record.pos,
+                action: record.action,
+                message: record.message.clone(),
+            }),
+            LogEvent::Item(record) => Ok(Resolved::Item {
+                timestamp: record.timestamp,
+                user: self.user_id(&record.user)?,
+                world: self.world_id(&record.world)?,
+                pos: record.pos,
+                action: record.action,
+                material: self
+                    .material_id(Some(&record.material))?
+                    .ok_or(StoreError::Corrupt("an item row without a material"))?,
+                amount: record.amount,
+                item_nbt: record.item_nbt.clone(),
+            }),
+            LogEvent::Session(record) => Ok(Resolved::Session {
+                timestamp: record.timestamp,
+                user: self.user_id(&record.user)?,
+                action: record.action,
+            }),
+            LogEvent::Username(record) => Ok(Resolved::Username {
+                timestamp: record.timestamp,
+                user: self.user_id(&record.user)?,
+                old_name: record.old_name.clone(),
+                new_name: record.new_name.clone(),
+            }),
+        }
+    }
+
+    /// Intern the batch and write it in one transaction. Returns the number of rows written.
+    pub fn insert_batch(&mut self, events: &[LogEvent]) -> Result<usize, StoreError> {
+        if events.is_empty() {
+            return Ok(0);
+        }
+        let resolved: Vec<Resolved> = events
+            .iter()
+            .map(|event| self.resolve(event))
+            .collect::<Result<Vec<_>, _>>()?;
+        let tx = self.conn.transaction()?;
+        {
+            let mut blocks = tx.prepare_cached(
+                "INSERT INTO block_logs \
+                 (timestamp, user_id, world_id, x, y, z, action, old_mat, old_nbt, new_mat, new_nbt) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            )?;
+            let mut containers = tx.prepare_cached(
+                "INSERT INTO container_logs \
+                 (timestamp, user_id, world_id, x, y, z, action, material_id, amount, item_nbt) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            )?;
+            let mut entities = tx.prepare_cached(
+                "INSERT INTO entity_logs \
+                 (timestamp, user_id, world_id, x, y, z, action, entity_type, entity_nbt) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )?;
+            let mut messages = tx.prepare_cached(
+                "INSERT INTO message_logs \
+                 (timestamp, user_id, world_id, x, y, z, action, message) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            let mut items = tx.prepare_cached(
+                "INSERT INTO item_logs \
+                 (timestamp, user_id, world_id, x, y, z, action, material_id, amount, item_nbt) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            )?;
+            let mut sessions = tx.prepare_cached(
+                "INSERT INTO session_logs (timestamp, user_id, action) VALUES (?1, ?2, ?3)",
+            )?;
+            let mut usernames = tx.prepare_cached(
+                "INSERT INTO username_log (timestamp, user_id, old_name, new_name) \
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for event in &resolved {
+                match event {
+                    Resolved::Block {
+                        timestamp,
+                        user,
+                        world,
+                        pos,
+                        action,
+                        old_mat,
+                        old_nbt,
+                        new_mat,
+                        new_nbt,
+                    } => {
+                        blocks.execute(params![
+                            timestamp,
+                            i64::from(*user),
+                            i64::from(*world),
+                            pos.x,
+                            pos.y,
+                            pos.z,
+                            i64::from(action.code()),
+                            old_mat.map(i64::from),
+                            old_nbt.as_deref(),
+                            new_mat.map(i64::from),
+                            new_nbt.as_deref(),
+                        ])?;
+                    }
+                    Resolved::Container {
+                        timestamp,
+                        user,
+                        world,
+                        pos,
+                        action,
+                        material,
+                        amount,
+                        item_nbt,
+                    } => {
+                        containers.execute(params![
+                            timestamp,
+                            i64::from(*user),
+                            i64::from(*world),
+                            pos.x,
+                            pos.y,
+                            pos.z,
+                            i64::from(action.code()),
+                            i64::from(*material),
+                            amount,
+                            item_nbt.as_deref(),
+                        ])?;
+                    }
+                    Resolved::Entity {
+                        timestamp,
+                        user,
+                        world,
+                        pos,
+                        action,
+                        entity_type,
+                        entity_nbt,
+                    } => {
+                        entities.execute(params![
+                            timestamp,
+                            i64::from(*user),
+                            i64::from(*world),
+                            pos.x,
+                            pos.y,
+                            pos.z,
+                            i64::from(action.code()),
+                            entity_type.as_str(),
+                            entity_nbt.as_deref(),
+                        ])?;
+                    }
+                    Resolved::Message {
+                        timestamp,
+                        user,
+                        world,
+                        pos,
+                        action,
+                        message,
+                    } => {
+                        messages.execute(params![
+                            timestamp,
+                            i64::from(*user),
+                            i64::from(*world),
+                            pos.x,
+                            pos.y,
+                            pos.z,
+                            i64::from(action.code()),
+                            message.as_str(),
+                        ])?;
+                    }
+                    Resolved::Item {
+                        timestamp,
+                        user,
+                        world,
+                        pos,
+                        action,
+                        material,
+                        amount,
+                        item_nbt,
+                    } => {
+                        items.execute(params![
+                            timestamp,
+                            i64::from(*user),
+                            i64::from(*world),
+                            pos.x,
+                            pos.y,
+                            pos.z,
+                            i64::from(action.code()),
+                            i64::from(*material),
+                            amount,
+                            item_nbt.as_deref(),
+                        ])?;
+                    }
+                    Resolved::Session {
+                        timestamp,
+                        user,
+                        action,
+                    } => {
+                        sessions.execute(params![
+                            timestamp,
+                            i64::from(*user),
+                            i64::from(action.code()),
+                        ])?;
+                    }
+                    Resolved::Username {
+                        timestamp,
+                        user,
+                        old_name,
+                        new_name,
+                    } => {
+                        usernames.execute(params![
+                            timestamp,
+                            i64::from(*user),
+                            old_name.as_str(),
+                            new_name.as_str(),
+                        ])?;
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(resolved.len())
+    }
+
+    /// Set the `rolled_back` flag of `ids` in every log table that carries one. Returns the rows
+    /// changed.
+    pub fn mark_rolled_back(
+        &self,
+        ids: &[RecordId],
+        rolled_back: bool,
+    ) -> Result<usize, StoreError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut values = Vec::with_capacity(ids.len() + 1);
+        values.push(Value::Integer(if rolled_back { 1 } else { 0 }));
+        values.extend(ids.iter().copied().map(Value::Integer));
+        let placeholders = vec!["?"; ids.len()].join(", ");
+        let mut changed = 0;
+        for table in [
+            "block_logs",
+            "container_logs",
+            "entity_logs",
+            "message_logs",
+            "item_logs",
+            "session_logs",
+        ] {
+            let sql = format!("UPDATE {table} SET rolled_back = ? WHERE id IN ({placeholders})");
+            changed += self.conn.execute(&sql, params_from_iter(values.iter()))?;
+        }
+        Ok(changed)
+    }
+
+    /// Delete every row older than `before` from every log table, its mirror and the moves.
+    /// Returns the rows removed.
+    pub fn purge_before(&mut self, before: Timestamp) -> Result<usize, StoreError> {
+        let tx = self.conn.transaction()?;
+        let mut removed = 0;
+        for table in [
+            "block_logs",
+            "container_logs",
+            "entity_logs",
+            "message_logs",
+            "item_logs",
+            "session_logs",
+            "username_log",
+        ] {
+            removed += tx.execute(
+                &format!("DELETE FROM {table} WHERE timestamp < ?1"),
+                params![before],
+            )?;
+        }
+        for table in [
+            "block_rolled_back",
+            "container_rolled_back",
+            "entity_rolled_back",
+            "message_rolled_back",
+            "item_rolled_back",
+            "session_rolled_back",
+        ] {
+            removed += tx.execute(
+                &format!("DELETE FROM {table} WHERE timestamp < ?1"),
+                params![before],
+            )?;
+        }
+        removed += tx.execute(
+            "DELETE FROM rollbacks WHERE timestamp < ?1",
+            params![before],
+        )?;
+        tx.commit()?;
+        Ok(removed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::super::block;
+    use super::*;
+    use crate::query::{Filter, Order};
+    use crate::types::{ItemRecord, MessageRecord, SessionRecord, UsernameRecord, unix_now};
+
+    static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir() -> std::path::PathBuf {
+        let unique = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "sunrise-coreprotect-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_file_store_switches_to_wal() {
+        let dir = temp_dir();
+        let store = SqliteStore::open(dir.join("logs.db")).unwrap();
+        assert_eq!(store.journal_mode().unwrap().to_ascii_lowercase(), "wal");
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_batch_interns_every_name_once_and_writes_the_rows() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let events = vec![
+            block(
+                "Alice",
+                "minecraft:overworld",
+                Position::new(1, 64, 2),
+                "minecraft:air",
+                "minecraft:stone",
+            ),
+            block(
+                "Alice",
+                "minecraft:overworld",
+                Position::new(1, 64, 3),
+                "minecraft:air",
+                "minecraft:dirt",
+            ),
+            block(
+                "Bob",
+                "minecraft:overworld",
+                Position::new(2, 64, 2),
+                "minecraft:stone",
+                "minecraft:air",
+            ),
+        ];
+        assert_eq!(store.insert_batch(&events).unwrap(), 3);
+        let counts = store.row_counts().unwrap();
+        assert_eq!((counts.users, counts.worlds), (2, 1));
+        assert_eq!(
+            counts.materials, 3,
+            "air, stone and dirt, each interned once"
+        );
+        assert_eq!(
+            (counts.blocks, counts.containers, counts.entities),
+            (3, 0, 0)
+        );
+
+        let rows = store
+            .block_at("minecraft:overworld", Position::new(1, 64, 2), 10, 0)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].user, "Alice");
+        assert_eq!(rows[0].old_mat.as_deref(), Some("minecraft:air"));
+        assert_eq!(rows[0].new_mat.as_deref(), Some("minecraft:stone"));
+        assert!(!rows[0].rolled_back);
+    }
+
+    #[test]
+    fn opening_an_existing_file_reloads_the_interning_tables() {
+        let dir = temp_dir();
+        let path = dir.join("logs.db");
+        {
+            let mut store = SqliteStore::open(&path).unwrap();
+            store
+                .insert_batch(&[block(
+                    "Alice",
+                    "minecraft:overworld",
+                    Position::new(0, 0, 0),
+                    "minecraft:air",
+                    "minecraft:stone",
+                )])
+                .unwrap();
+        }
+        let store = SqliteStore::open(&path).unwrap();
+        assert_eq!(store.interner.user("Alice"), Some(1));
+        assert_eq!(
+            store
+                .interner
+                .material("minecraft:stone")
+                .map(|id: MaterialId| id),
+            Some(2)
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_rollback_flag_round_trips_and_purge_removes_old_rows() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store
+            .insert_batch(&[block(
+                "Alice",
+                "minecraft:overworld",
+                Position::new(0, 64, 0),
+                "minecraft:air",
+                "minecraft:stone",
+            )])
+            .unwrap();
+        let rows = store
+            .block_at("minecraft:overworld", Position::new(0, 64, 0), 10, 0)
+            .unwrap();
+        assert_eq!(store.mark_rolled_back(&[rows[0].id], true).unwrap(), 1);
+        let rows = store
+            .block_at("minecraft:overworld", Position::new(0, 64, 0), 10, 0)
+            .unwrap();
+        assert!(rows[0].rolled_back);
+
+        assert_eq!(store.purge_before(unix_now() + 60).unwrap(), 1);
+        assert!(
+            store
+                .block_at("minecraft:overworld", Position::new(0, 64, 0), 10, 0)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_rollback_flag_round_trips_on_message_item_and_session_rows() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let here = Position::new(2, 64, 2);
+        let mut message = MessageRecord::new(
+            "Alice",
+            "minecraft:overworld",
+            here,
+            Action::Command,
+            "/spawn",
+        );
+        message.timestamp = 1_000;
+        let mut item = ItemRecord::new(
+            "Alice",
+            "minecraft:overworld",
+            here,
+            Action::InventoryRemove,
+            "minecraft:stone",
+            -1,
+        );
+        item.timestamp = 1_000;
+        let mut logout = SessionRecord::new("Alice", Action::SessionLogout);
+        logout.timestamp = 1_000;
+        store
+            .insert_batch(&[
+                LogEvent::Message(message),
+                LogEvent::Item(item),
+                LogEvent::Session(logout),
+            ])
+            .unwrap();
+
+        let messages = store
+            .messages_at("minecraft:overworld", here, 10, 0)
+            .unwrap();
+        let items = store.items_at("minecraft:overworld", here, 10, 0).unwrap();
+        let sessions = store
+            .query_sessions(&Filter::default(), Order::NewestFirst, 10, 0)
+            .unwrap();
+        let ids = vec![messages[0].id, items[0].id, sessions[0].id];
+        assert_eq!(store.mark_rolled_back(&ids, true).unwrap(), 3);
+
+        assert!(
+            store
+                .messages_at("minecraft:overworld", here, 10, 0)
+                .unwrap()[0]
+                .rolled_back
+        );
+        assert!(store.items_at("minecraft:overworld", here, 10, 0).unwrap()[0].rolled_back);
+        assert!(
+            store
+                .query_sessions(&Filter::default(), Order::NewestFirst, 10, 0)
+                .unwrap()[0]
+                .rolled_back
+        );
+
+        assert_eq!(store.mark_rolled_back(&ids, false).unwrap(), 3);
+        assert!(
+            !store
+                .query_sessions(&Filter::default(), Order::NewestFirst, 10, 0)
+                .unwrap()[0]
+                .rolled_back
+        );
+    }
+
+    #[test]
+    fn purge_removes_every_new_log_table() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let here = Position::new(0, 64, 0);
+        let mut message =
+            MessageRecord::new("Alice", "minecraft:overworld", here, Action::Chat, "hi");
+        message.timestamp = 1_000;
+        let mut item = ItemRecord::new(
+            "Alice",
+            "minecraft:overworld",
+            here,
+            Action::ItemAdd,
+            "minecraft:apple",
+            1,
+        );
+        item.timestamp = 1_000;
+        let mut login = SessionRecord::new("Alice", Action::SessionLogin);
+        login.timestamp = 1_000;
+        let mut username = UsernameRecord::new("Alice", "AliceOld", "Alice");
+        username.timestamp = 1_000;
+        store
+            .insert_batch(&[
+                LogEvent::Message(message),
+                LogEvent::Item(item),
+                LogEvent::Session(login),
+                LogEvent::Username(username),
+            ])
+            .unwrap();
+
+        assert_eq!(store.purge_before(2_000).unwrap(), 4);
+        let counts = store.row_counts().unwrap();
+        assert_eq!(
+            (
+                counts.messages,
+                counts.items,
+                counts.sessions,
+                counts.usernames
+            ),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(counts.users, 1, "purging rows keeps the interned names");
+    }
+}

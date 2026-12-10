@@ -1,0 +1,195 @@
+# CoreProtect parity ledger for sunrise-coreprotect.
+#
+# Every entry below comes from CoreProtect 22.4 (PlayPro/CoreProtect v22.4):
+# Database.java for the tables, CommandHandler.java for the invocations, the
+# listener/ and paper/listener/ trees for the 55 listener classes, and Config.java
+# for the config keys.
+#
+# status = core: implemented in this crate
+#          primitive: the engine pieces exist, only the command or UI wiring is missing
+#          pending: not implemented anywhere yet
+#          plugin: owned by the plugin facade, out of this crate's scope
+
+tables = [
+  { upstream = "co_art_map", ours = [], status = "pending", note = "map-art ids; nothing writes or reads them yet" },
+  { upstream = "co_block", ours = ["block_logs", "block_rolled_back"], status = "core", note = "one row per block write, plus the undo mirror" },
+  { upstream = "co_blockdata_map", ours = [], status = "pending", note = "we intern block states by name in materials and keep no legacy data map" },
+  { upstream = "co_chat", ours = ["message_logs", "message_rolled_back"], status = "core", note = "chat rows share message_logs behind a:chat" },
+  { upstream = "co_command", ours = ["message_logs", "message_rolled_back"], status = "core", note = "command rows share message_logs behind a:command" },
+  { upstream = "co_container", ours = ["container_logs", "container_rolled_back"], status = "core", note = "slot-level container diff rows" },
+  { upstream = "co_database_lock", ours = ["store::lock"], status = "core", note = "cross-process lock file instead of a table" },
+  { upstream = "co_entity", ours = ["entity_logs", "entity_rolled_back"], status = "core", note = "kill, spawn and transform rows" },
+  { upstream = "co_entity_map", ours = [], status = "pending", note = "no entity data interning yet" },
+  { upstream = "co_item", ours = ["item_logs", "item_rolled_back"], status = "core", note = "drops, pickups and container item moves" },
+  { upstream = "co_material_map", ours = ["materials"], status = "core", note = "bidirectional interned material table" },
+  { upstream = "co_session", ours = ["session_logs", "session_rolled_back"], status = "core", note = "login and logout rows" },
+  { upstream = "co_sign", ours = [], status = "pending", note = "sign text has no table of its own; the sign-text toggle is wired but unused" },
+  { upstream = "co_skull", ours = [], status = "pending", note = "player head profiles are not stored" },
+  { upstream = "co_user", ours = ["users"], status = "core", note = "interned usernames, pseudo users included" },
+  { upstream = "co_username_log", ours = ["username_log", "username_rolled_back"], status = "core", note = "rename history behind a:username" },
+  { upstream = "co_version", ours = ["store::schema", "store::migrate"], status = "core", note = "SCHEMA_VERSION plus forward migrations replace the co_version rows" },
+  { upstream = "co_world", ours = ["worlds"], status = "core", note = "interned world names" },
+]
+
+commands = [
+  { upstream = "/co help", ours = [], status = "pending", note = "no command surface in this crate" },
+  { upstream = "/co inspect", ours = ["query", "store::read"], status = "primitive", note = "point lookups exist; the inspector UI is the plugin's" },
+  { upstream = "/co lookup", ours = ["query", "store::read", "pipeline"], status = "primitive", note = "filter parsing and paginated reads exist; the command handler is the plugin's" },
+  { upstream = "/co lookup <page>:<lines>", ours = ["query"], status = "primitive", note = "limit and offset are already parameters of every read" },
+  { upstream = "/co rollback", ours = ["rollback", "store::rollback"], status = "primitive", note = "chunk-grouped plans and the undo mirror exist; the command handler is the plugin's" },
+  { upstream = "/co restore", ours = ["rollback", "store::rollback"], status = "primitive", note = "same plan and mirror path, opposite direction" },
+  { upstream = "/co undo", ours = ["store::rollback"], status = "primitive", note = "last_rollback and finish_undo exist; needs the command handler" },
+  { upstream = "/co rollback (apply)", ours = ["store::rollback"], status = "primitive", note = "applied ids are already recorded per rollback id" },
+  { upstream = "/co rollback (cancel)", ours = [], status = "pending", note = "no rollback preview to cancel yet" },
+  { upstream = "/co purge", ours = ["store::write", "pipeline"], status = "primitive", note = "purge_before covers every table including the mirrors" },
+  { upstream = "/co near", ours = ["query"], status = "primitive", note = "a radius filter is part of the filter grammar" },
+  { upstream = "/co teleport", ours = [], status = "pending", note = "needs the server entity API" },
+  { upstream = "/co reload", ours = ["config"], status = "primitive", note = "config parsing is complete; hot reload belongs to the plugin" },
+  { upstream = "/co status", ours = ["pipeline"], status = "primitive", note = "PipelineSnapshot and PipelineStats are the status payload" },
+  { upstream = "/co consumer", ours = ["pipeline"], status = "primitive", note = "flush and shutdown commands exist on the pipeline" },
+]
+
+listener_families = [
+  { upstream = "BlockBreakListener", status = "pending" },
+  { upstream = "BlockBurnListener", status = "pending" },
+  { upstream = "BlockDispenseListener", status = "pending" },
+  { upstream = "BlockExplodeListener", status = "pending" },
+  { upstream = "BlockFadeListener", status = "pending" },
+  { upstream = "BlockFertilizeListener", status = "pending" },
+  { upstream = "BlockFormListener", status = "pending" },
+  { upstream = "BlockFromToListener", status = "pending" },
+  { upstream = "BlockIgniteListener", status = "pending" },
+  { upstream = "BlockPistonListener", status = "pending" },
+  { upstream = "BlockPlaceListener", status = "pending" },
+  { upstream = "BlockSpreadListener", status = "pending" },
+  { upstream = "CampfireStartListener", status = "pending" },
+  { upstream = "PluginChannelHandshakeListener", status = "pending" },
+  { upstream = "PluginChannelListener", status = "pending" },
+  { upstream = "CreatureSpawnListener", status = "pending" },
+  { upstream = "EntityBlockFormListener", status = "pending" },
+  { upstream = "EntityChangeBlockListener", status = "pending" },
+  { upstream = "EntityDamageByBlockListener", status = "pending" },
+  { upstream = "EntityDamageByEntityListener", status = "pending" },
+  { upstream = "EntityDeathListener", status = "pending" },
+  { upstream = "EntityExplodeListener", status = "pending" },
+  { upstream = "EntityInteractListener", status = "pending" },
+  { upstream = "EntityPickupItemListener", status = "pending" },
+  { upstream = "HangingBreakByEntityListener", status = "pending" },
+  { upstream = "HangingBreakListener", status = "pending" },
+  { upstream = "HangingPlaceListener", status = "pending" },
+  { upstream = "ArmorStandManipulateListener", status = "pending" },
+  { upstream = "CraftItemListener", status = "pending" },
+  { upstream = "FoodLevelChangeListener", status = "pending" },
+  { upstream = "HopperPullListener", status = "pending" },
+  { upstream = "HopperPushListener", status = "pending" },
+  { upstream = "InventoryChangeListener", status = "pending" },
+  { upstream = "InventoryClickListener", status = "pending" },
+  { upstream = "PlayerBucketEmptyListener", status = "pending" },
+  { upstream = "PlayerBucketFillListener", status = "pending" },
+  { upstream = "PlayerChatListener", status = "pending" },
+  { upstream = "PlayerCommandListener", status = "pending" },
+  { upstream = "PlayerDeathListener", status = "pending" },
+  { upstream = "PlayerDropItemListener", status = "pending" },
+  { upstream = "PlayerInteractEntityListener", status = "pending" },
+  { upstream = "PlayerInteractListener", status = "pending" },
+  { upstream = "PlayerItemBreakListener", status = "pending" },
+  { upstream = "PlayerJoinListener", status = "pending" },
+  { upstream = "PlayerPickupArrowListener", status = "pending" },
+  { upstream = "PlayerQuitListener", status = "pending" },
+  { upstream = "PlayerTakeLecternBookListener", status = "pending" },
+  { upstream = "ProjectileLaunchListener", status = "pending" },
+  { upstream = "SignChangeListener", status = "pending" },
+  { upstream = "ChunkPopulateListener", status = "pending" },
+  { upstream = "LeavesDecayListener", status = "pending" },
+  { upstream = "PortalCreateListener", status = "pending" },
+  { upstream = "StructureGrowListener", status = "pending" },
+  { upstream = "BlockPreDispenseListener", status = "pending" },
+  { upstream = "PaperChatListener", status = "pending" },
+]
+
+config_keys = [
+  { upstream = "api-enabled", status = "pending", ours = "plugin API surface" },
+  { upstream = "block-break", status = "core", ours = "logging.block_break" },
+  { upstream = "block-burn", status = "core", ours = "logging.block_burn" },
+  { upstream = "block-ignite", status = "core", ours = "logging.block_ignite" },
+  { upstream = "block-movement", status = "pending", ours = "narrower than CP: blocks moved by mobs are not classified" },
+  { upstream = "block-place", status = "core", ours = "logging.block_place" },
+  { upstream = "buckets", status = "core", ours = "logging.buckets" },
+  { upstream = "check-updates", status = "pending", ours = "plugin concern" },
+  { upstream = "database", status = "core", ours = "database" },
+  { upstream = "database-lock", status = "core", ours = "store::lock is always on" },
+  { upstream = "default-radius", status = "core", ours = "default_radius" },
+  { upstream = "disable-wal", status = "pending", ours = "we always run WAL" },
+  { upstream = "donation-key", status = "pending", ours = "network feature we do not ship" },
+  { upstream = "enable-ssl", status = "pending", ours = "SQLite only" },
+  { upstream = "entity-change", status = "pending", ours = "mob block changes are not classified yet" },
+  { upstream = "entity-kills", status = "core", ours = "logging.entity_kills" },
+  { upstream = "exclude-tnt", status = "core", ours = "logging.exclude_tnt" },
+  { upstream = "explosions", status = "core", ours = "logging.explosions" },
+  { upstream = "hopper-filter-meta", status = "pending", ours = "item metadata filtering is not parsed" },
+  { upstream = "hopper-transactions", status = "core", ours = "logging.hopper_transactions" },
+  { upstream = "hover-events", status = "pending", ours = "plugin UI concern" },
+  { upstream = "item-drops", status = "core", ours = "logging.item_drops" },
+  { upstream = "item-pickups", status = "core", ours = "logging.item_pickups" },
+  { upstream = "item-transactions", status = "core", ours = "logging.item_transactions" },
+  { upstream = "language", status = "pending", ours = "plugin UI concern" },
+  { upstream = "lava-flow", status = "core", ours = "logging.lava_flow" },
+  { upstream = "leaf-decay", status = "core", ours = "logging.leaf_decay" },
+  { upstream = "liquid-tracking", status = "core", ours = "logging.liquid_tracking" },
+  { upstream = "log-cancelled-chat", status = "pending", ours = "plugin chat hook concern" },
+  { upstream = "maximum-pool-size", status = "pending", ours = "single writer connection by design" },
+  { upstream = "max-radius", status = "core", ours = "max_radius" },
+  { upstream = "mushroom-growth", status = "core", ours = "logging.mushroom_growth" },
+  { upstream = "mysql-database", status = "pending", ours = "SQLite only" },
+  { upstream = "mysql-host", status = "pending", ours = "SQLite only" },
+  { upstream = "mysql-password", status = "pending", ours = "SQLite only" },
+  { upstream = "mysql-port", status = "pending", ours = "SQLite only" },
+  { upstream = "mysql-username", status = "pending", ours = "SQLite only" },
+  { upstream = "natural-break", status = "core", ours = "logging.natural_break" },
+  { upstream = "network-debug", status = "pending", ours = "network feature we do not ship" },
+  { upstream = "pistons", status = "core", ours = "logging.pistons" },
+  { upstream = "player-commands", status = "core", ours = "logging.player_commands" },
+  { upstream = "player-interactions", status = "pending", ours = "clicks are not classified yet" },
+  { upstream = "player-messages", status = "core", ours = "logging.player_messages" },
+  { upstream = "player-sessions", status = "core", ours = "logging.player_sessions" },
+  { upstream = "portals", status = "core", ours = "logging.portals" },
+  { upstream = "rollback-entities", status = "core", ours = "rollback_entities" },
+  { upstream = "rollback-items", status = "pending", ours = "items roll back unconditionally; no toggle" },
+  { upstream = "sculk-spread", status = "core", ours = "logging.sculk_spread" },
+  { upstream = "sign-text", status = "core", ours = "logging.sign_text" },
+  { upstream = "skip-generic-data", status = "core", ours = "skip_generic_data" },
+  { upstream = "table-prefix", status = "pending", ours = "our schema owns its table names" },
+  { upstream = "tree-growth", status = "core", ours = "logging.tree_growth" },
+  { upstream = "unknown-logging", status = "pending", ours = "unclassified writes are logged as the generic tail instead" },
+  { upstream = "use-mysql", status = "pending", ours = "SQLite only" },
+  { upstream = "username-changes", status = "core", ours = "username_log table behind a:username" },
+  { upstream = "verbose", status = "core", ours = "logging.verbose" },
+  { upstream = "vine-growth", status = "core", ours = "logging.vine_growth" },
+  { upstream = "water-flow", status = "core", ours = "logging.water_flow" },
+  { upstream = "worldedit", status = "pending", ours = "plugin integration" },
+]
+
+[features]
+rollback = { status = "core", note = "core: Filter to RollbackPlan to chunk-grouped RollbackStep, applied in one transaction" }
+undo = { status = "core", note = "core: rollback ids, the per-table mirrors and finish_undo" }
+inspect = { status = "primitive", note = "core: point lookups per table; the click-driven inspector is the plugin's" }
+lookup = { status = "primitive", note = "core: filter grammar, ordering, pagination and per-action tables" }
+purge = { status = "core", note = "core: purge_before across log, mirror and rollback rows" }
+
+[ledger]
+upstream = "CoreProtect 22.4"
+upstream_source = "PlayPro/CoreProtect v22.4"
+crate_name = "sunrise-coreprotect"
+crate_version = "0.1.0"
+updated = "2026-12-10"
+
+[counts]
+tables = 18
+tables_core = 13
+commands = 15
+commands_core = 0
+commands_primitive = 12
+listener_families = 55
+listener_families_core = 0
+config_keys = 59
+config_keys_core = 35
