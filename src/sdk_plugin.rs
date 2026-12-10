@@ -87,9 +87,9 @@ impl AppliedCounts {
 pub struct CoreProtectService {
     data_dir: PathBuf,
     database: PathBuf,
-    config: RwLock<CoreProtectConfig>,
-    pipeline: Mutex<Option<LogPipeline>>,
-    inspector: Mutex<Inspector>,
+    config: Arc<RwLock<CoreProtectConfig>>,
+    pipeline: Arc<LogPipeline>,
+    inspector: Arc<Mutex<Inspector>>,
     previews: Mutex<HashMap<String, PendingRollback>>,
     pages: Mutex<HashMap<String, Vec<String>>>,
     blacklist: RwLock<Blacklist>,
@@ -130,9 +130,9 @@ impl CoreProtectService {
         Self {
             data_dir,
             database,
-            config: RwLock::new(config),
-            pipeline: Mutex::new(Some(pipeline)),
-            inspector: Mutex::new(Inspector::new()),
+            config: Arc::new(RwLock::new(config)),
+            pipeline: Arc::new(pipeline),
+            inspector: Arc::new(Mutex::new(Inspector::new())),
             previews: Mutex::new(HashMap::new()),
             pages: Mutex::new(HashMap::new()),
             blacklist: RwLock::new(Blacklist::default()),
@@ -164,6 +164,19 @@ impl CoreProtectService {
             .clone()
     }
 
+    /// The one pipeline listeners and commands share.
+    pub fn pipeline(&self) -> Arc<LogPipeline> {
+        Arc::clone(&self.pipeline)
+    }
+
+    pub fn inspector_handle(&self) -> Arc<Mutex<Inspector>> {
+        Arc::clone(&self.inspector)
+    }
+
+    pub fn config_handle(&self) -> Arc<RwLock<CoreProtectConfig>> {
+        Arc::clone(&self.config)
+    }
+
     pub fn network_debug(&self) -> bool {
         self.network_debug.load(Ordering::Relaxed)
     }
@@ -174,11 +187,7 @@ impl CoreProtectService {
 
     /// Push one event into the logger's bounded queue.
     pub fn log(&self, event: LogEvent) -> PushOutcome {
-        let guard = Self::guard(&self.pipeline);
-        match guard.as_ref() {
-            Some(pipeline) => pipeline.log(event),
-            None => PushOutcome::Closed,
-        }
+        self.pipeline.log(event)
     }
 
     pub fn is_blacklisted(&self, entry: &BlacklistEntry<'_>) -> bool {
@@ -189,27 +198,18 @@ impl CoreProtectService {
     }
 
     pub fn stats(&self) -> PipelineSnapshot {
-        let guard = Self::guard(&self.pipeline);
-        match guard.as_ref() {
-            Some(pipeline) => pipeline.stats(),
-            None => PipelineSnapshot::default(),
-        }
+        self.pipeline.stats()
     }
 
     pub fn paused(&self) -> bool {
-        let guard = Self::guard(&self.pipeline);
-        guard.as_ref().is_some_and(|pipeline| pipeline.paused())
+        self.pipeline.paused()
     }
 
     fn with_pipeline<T>(
         &self,
         send: impl FnOnce(&LogPipeline) -> Result<Receiver<StoreResult<T>>, PipelineError>,
     ) -> Result<T, StoreError> {
-        let guard = Self::guard(&self.pipeline);
-        let pipeline = guard
-            .as_ref()
-            .ok_or_else(|| StoreError::Busy("the log pipeline is not running".to_owned()))?;
-        let receiver = send(pipeline).map_err(|error| StoreError::Busy(error.to_string()))?;
+        let receiver = send(&self.pipeline).map_err(|error| StoreError::Busy(error.to_string()))?;
         match receiver.recv_timeout(Duration::from_secs(5)) {
             Ok(result) => result,
             Err(_) => Err(StoreError::Busy(
@@ -325,39 +325,26 @@ impl CoreProtectService {
 
     /// Pause (`false`) or resume (`true`) new log writes.
     pub fn set_paused(&self, paused: bool) -> bool {
-        let guard = Self::guard(&self.pipeline);
-        match guard.as_ref() {
-            Some(pipeline) => {
-                if paused {
-                    pipeline.pause();
-                } else {
-                    pipeline.resume();
-                }
-                true
-            }
-            None => false,
+        if paused {
+            self.pipeline.pause();
+        } else {
+            self.pipeline.resume();
         }
+        true
     }
 
     /// Commit everything buffered so far.
     pub fn flush(&self) -> Result<(), String> {
-        let guard = Self::guard(&self.pipeline);
-        let pipeline = guard
-            .as_ref()
-            .ok_or_else(|| "the log pipeline is not running".to_owned())?;
         let config = self.config();
-        pipeline
+        self.pipeline
             .flush(Duration::from_secs(config.batch_ms.max(1) / 1000 + 5))
             .map_err(|error| error.to_string())
     }
 
     /// Flush, stop the worker and drop every per-player preview or inspector toggle.
     pub fn shutdown(&self) {
-        let pipeline = Self::guard(&self.pipeline).take();
-        if let Some(pipeline) = pipeline {
-            let _ = pipeline.shutdown();
-        }
-        Self::guard(&self.inspector).clear();
+        let _ = self.pipeline.shutdown();
+        Self::guard(self.inspector.as_ref()).clear();
         Self::guard(&self.previews).clear();
         Self::guard(&self.pages).clear();
     }
@@ -366,11 +353,11 @@ impl CoreProtectService {
 
     /// Toggle `/co i` for `player`, returning whether it is now on.
     pub fn toggle_inspector(&self, player: &str) -> bool {
-        Self::guard(&self.inspector).toggle(player)
+        Self::guard(self.inspector.as_ref()).toggle(player)
     }
 
     pub fn inspector_enabled(&self, player: &str) -> bool {
-        Self::guard(&self.inspector).is_inspecting(player)
+        Self::guard(self.inspector.as_ref()).is_inspecting(player)
     }
 
     /// Format one inspector click at `pos` in `world`.
@@ -723,7 +710,9 @@ fn apply_entities(
         };
         server.with_world(&world_id, &mut |world| {
             if spawn {
-                let data = row.entity_nbt.as_ref().map(|nbt| nbt.as_bytes().to_vec());
+                let data = row.entity_nbt.as_deref().map(|nbt| {
+                    crate::listeners::unhex(nbt).unwrap_or_else(|| nbt.as_bytes().to_vec())
+                });
                 if world
                     .spawn_entity_with_data(&row.entity_type, location.clone(), data)
                     .is_ok()
@@ -864,6 +853,12 @@ impl Plugin for CoreProtectPlugin {
         );
         ctx.register_service(Arc::clone(&service))?;
         crate::commands::register(ctx, Arc::clone(&service))?;
+        crate::listeners::register_listeners(
+            ctx,
+            service.pipeline(),
+            service.inspector_handle(),
+            service.config_handle(),
+        )?;
         self.service = Some(service);
         Ok(())
     }

@@ -167,7 +167,7 @@ impl From<StoreError> for PipelineError {
 /// The handle the game keeps. Dropping it flushes the buffered events and joins the worker.
 pub struct LogPipeline {
     tx: SyncSender<Command>,
-    worker: Option<JoinHandle<()>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
     stats: Arc<PipelineStats>,
 }
 
@@ -181,7 +181,11 @@ impl LogPipeline {
             .name("coreprotect-log".to_owned())
             .spawn(move || worker_loop(store, rx, config, worker_stats))
             .ok();
-        Self { tx, worker, stats }
+        Self {
+            tx,
+            worker: Mutex::new(worker),
+            stats,
+        }
     }
 
     /// Push one event. Never blocks: a full queue drops it.
@@ -609,8 +613,9 @@ impl LogPipeline {
         self.stats.snapshot()
     }
 
-    /// Flush, stop the worker and join it.
-    pub fn shutdown(mut self) -> Result<(), PipelineError> {
+    /// Flush, stop the worker and join it. Idempotent, so an `Arc<LogPipeline>` can be stopped
+    /// while listeners still hold clones.
+    pub fn shutdown(&self) -> Result<(), PipelineError> {
         self.stop()
     }
 
@@ -621,8 +626,13 @@ impl LogPipeline {
         })
     }
 
-    fn stop(&mut self) -> Result<(), PipelineError> {
-        let Some(worker) = self.worker.take() else {
+    fn stop(&self) -> Result<(), PipelineError> {
+        let worker = self
+            .worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        let Some(worker) = worker else {
             return Ok(());
         };
         let (reply, received) = mpsc::sync_channel(1);

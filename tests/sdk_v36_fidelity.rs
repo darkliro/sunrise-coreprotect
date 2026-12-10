@@ -1,0 +1,581 @@
+//! End-to-end fidelity proof for `sunrise-coreprotect` on SDK v3.6.0.
+//!
+//! Every case runs through the real `PluginManager` + `LiveServerHost`: live events are
+//! dispatched on the bus, the pipeline flushes to SQLite, `/co` commands mutate the world, and
+//! `disable_all` must leave the host with no service, command, listener or Folia task.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use sunrise_coreprotect::sdk_plugin::{CoreProtectPlugin, CoreProtectService, PLUGIN_NAME};
+use sunrise_plugin_sdk::actor::{CommandActor, VecMessageSink};
+use sunrise_plugin_sdk::block_data::BlockFace;
+use sunrise_plugin_sdk::entity::{EntityId, EquipmentSlot};
+use sunrise_plugin_sdk::error::SdkResult;
+use sunrise_plugin_sdk::event::{Cancellable, dispatch_event};
+use sunrise_plugin_sdk::events::block::{BlockBreakEvent, BlockPlaceEvent};
+use sunrise_plugin_sdk::events::entity::EntityDeathEvent;
+use sunrise_plugin_sdk::events::inventory::{
+    InventoryClickEvent, InventoryCloseEvent, InventoryOpenEvent,
+};
+use sunrise_plugin_sdk::events::player::{InteractAction, PlayerInteractEvent};
+use sunrise_plugin_sdk::identity::{InventoryId, PlayerId, PlayerRef, WorldId};
+use sunrise_plugin_sdk::inventory::{
+    ClickType, Inventory, InventoryAction, InventoryHolder, InventoryKind, InventorySection,
+};
+use sunrise_plugin_sdk::item::{ItemStack, MaterialId};
+use sunrise_plugin_sdk::live_host::LiveServerHost;
+use sunrise_plugin_sdk::manager::{PluginManager, PluginState};
+use sunrise_plugin_sdk::pdc::NamespacedKey;
+use sunrise_plugin_sdk::player::MockPlayer;
+use sunrise_plugin_sdk::plugin::CommandResult;
+use sunrise_plugin_sdk::prelude::*;
+use sunrise_plugin_sdk::spatial::{BlockPos, Location};
+use sunrise_plugin_sdk::world::{BlockState, MockWorld};
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "sunrise-coreprotect-fidelity-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).expect("create isolated temp data dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+struct Rig {
+    service: Arc<CoreProtectService>,
+    manager: PluginManager,
+    host: LiveServerHost,
+    data_dir: TempDir,
+    world: WorldId,
+    player: PlayerId,
+    actor: CommandActor,
+}
+
+impl Rig {
+    fn new(label: &str) -> SdkResult<Self> {
+        Self::with_containers(label, Vec::new())
+    }
+
+    fn with_containers(label: &str, containers: Vec<(BlockPos, Inventory)>) -> SdkResult<Self> {
+        let data_dir = TempDir::new(label);
+        let mut manager = PluginManager::new();
+        manager.register(Box::new(CoreProtectPlugin::new()))?;
+
+        let mut host = LiveServerHost::new();
+        host.server_mut().set_data_dir(data_dir.path());
+        let world = WorldId::new("overworld")?;
+        let mut mock_world = MockWorld::new(world.clone());
+        for (pos, inventory) in containers {
+            mock_world.set_container(pos, inventory);
+        }
+        host.server_mut().add_world(mock_world);
+
+        let player = PlayerId::new(0x5eed_0000_0000_0001);
+        let location = Location::at(world.clone(), 8.5, 64.0, 8.5);
+        let mut mock_player = MockPlayer::new(player, "Steve", location.clone());
+        mock_player.set_op(true);
+        host.server_mut().add_player(mock_player);
+
+        let enabled = manager.enable_all(&mut host)?;
+        assert_eq!(enabled, vec![PLUGIN_NAME.to_owned()]);
+
+        let service = host.services().require::<CoreProtectService>()?;
+        let actor = CommandActor::player(PlayerRef::new(player, "Steve"), Some(location));
+        Ok(Self {
+            service,
+            manager,
+            host,
+            data_dir,
+            world,
+            player,
+            actor,
+        })
+    }
+
+    fn dispatch(&mut self, line: &str) -> SdkResult<(CommandResult, Vec<String>)> {
+        let dispatcher = std::mem::take(self.host.commands_mut());
+        let mut sink = VecMessageSink::new();
+        let result = dispatcher.dispatch(&self.actor, &mut self.host, line, &mut sink);
+        *self.host.commands_mut() = dispatcher;
+        result.map(|result| (result, sink.messages().to_vec()))
+    }
+
+    fn run_ok(&mut self, line: &str) -> Vec<String> {
+        let (result, messages) = self.dispatch(line).expect("dispatch command");
+        assert!(
+            !matches!(result, CommandResult::Denied(_)),
+            "{line} denied: {result:?}"
+        );
+        assert!(
+            !matches!(result, CommandResult::Error(_)),
+            "{line} failed: {result:?} {messages:?}"
+        );
+        messages
+    }
+
+    fn set_block(&mut self, pos: BlockPos, state: BlockState) {
+        self.host
+            .server_mut()
+            .with_world(&self.world, &mut |world| {
+                world.set_block(pos, state.clone()).expect("set block");
+            });
+    }
+
+    fn block(&mut self, pos: BlockPos) -> BlockState {
+        let mut state = BlockState::air();
+        self.host
+            .server_mut()
+            .with_world(&self.world, &mut |world| {
+                state = world.get_block(pos);
+            });
+        state
+    }
+
+    fn set_container(&mut self, pos: BlockPos, inventory: Inventory) {
+        self.host
+            .server_mut()
+            .with_world(&self.world, &mut |world| {
+                world.with_container(pos, &mut |live| *live = inventory.clone());
+            });
+    }
+
+    fn container_count(&mut self, pos: BlockPos, material: &MaterialId) -> u32 {
+        let mut count = 0;
+        self.host
+            .server_mut()
+            .with_world(&self.world, &mut |world| {
+                world.with_container(pos, &mut |inventory| {
+                    for slot in 0..inventory.size() {
+                        if let Ok(Some(item)) = inventory.get(slot)
+                            && item.material == *material
+                        {
+                            count += u32::from(item.amount);
+                        }
+                    }
+                });
+            });
+        count
+    }
+
+    fn spawn_with_data(&mut self, kind: &str, pos: BlockPos, data: Vec<u8>) -> SdkResult<EntityId> {
+        let location = Location::at(
+            self.world.clone(),
+            f64::from(pos.x) + 0.5,
+            f64::from(pos.y),
+            f64::from(pos.z) + 0.5,
+        );
+        let mut spawned = None;
+        self.host
+            .server_mut()
+            .with_world(&self.world, &mut |world| {
+                spawned = world
+                    .spawn_entity_with_data(kind, location.clone(), Some(data.clone()))
+                    .ok();
+            });
+        spawned.ok_or_else(|| {
+            sunrise_plugin_sdk::error::SdkError::PluginError("spawn failed".to_owned())
+        })
+    }
+
+    fn remove_entity(&mut self, id: EntityId) {
+        self.host
+            .server_mut()
+            .with_world(&self.world, &mut |world| {
+                world.remove_entity(id);
+            });
+    }
+
+    fn entity_kinds(&mut self, pos: BlockPos) -> Vec<String> {
+        let bounds = sunrise_plugin_sdk::world_services::BoundingBox::new(
+            BlockPos::new(pos.x - 1, pos.y - 1, pos.z - 1),
+            BlockPos::new(pos.x + 1, pos.y + 1, pos.z + 1),
+        );
+        let mut kinds = Vec::new();
+        self.host
+            .server_mut()
+            .with_world(&self.world, &mut |world| {
+                kinds = world
+                    .entities_in_box(&bounds)
+                    .into_iter()
+                    .map(|entity| entity.kind.to_string())
+                    .collect();
+            });
+        kinds
+    }
+
+    fn persistent_data(&mut self) -> Option<Vec<u8>> {
+        let mut data = None;
+        self.host
+            .server_mut()
+            .with_world(&self.world, &mut |world| {
+                let bounds = sunrise_plugin_sdk::world_services::BoundingBox::new(
+                    BlockPos::new(0, 0, 0),
+                    BlockPos::new(32, 128, 32),
+                );
+                let ids: Vec<EntityId> = world
+                    .entities_in_box(&bounds)
+                    .into_iter()
+                    .map(|entity| EntityId::new(entity.id))
+                    .collect();
+                for id in ids {
+                    world.with_entity(id, &mut |entity| {
+                        data = entity.persistent_data().map(|bytes| bytes.to_vec());
+                    });
+                }
+            });
+        data
+    }
+
+    fn flush(&self) {
+        self.service.flush().expect("flush the pipeline");
+    }
+
+    fn teardown(&mut self) -> SdkResult<()> {
+        self.manager.disable_all(&mut self.host)?;
+        assert_eq!(
+            self.manager.state(PLUGIN_NAME),
+            Some(&PluginState::Disabled)
+        );
+        assert!(self.manager.enabled_plugins().is_empty());
+        assert!(self.host.services().is_empty(), "leaked services");
+        assert_eq!(self.host.commands().command_count(), 0, "leaked commands");
+        assert_eq!(
+            self.host.event_bus().listener_count(),
+            0,
+            "leaked listeners"
+        );
+        assert!(
+            self.host.folia().folia_handle().is_empty(),
+            "leaked Folia tasks"
+        );
+        assert_eq!(
+            self.host.folia_mut().cancel_all_for_plugin(PLUGIN_NAME),
+            0,
+            "leaked Folia tasks"
+        );
+        assert_eq!(
+            self.host.scheduler_mut().cancel_plugin(PLUGIN_NAME),
+            0,
+            "leaked scheduler tasks"
+        );
+        assert!(
+            self.data_dir
+                .path()
+                .join(PLUGIN_NAME)
+                .join("coreprotect.db")
+                .is_file(),
+            "the engine did not persist its database"
+        );
+        Ok(())
+    }
+}
+
+fn stone() -> MaterialId {
+    MaterialId::parse("minecraft:stone").expect("stone material")
+}
+
+fn air() -> BlockState {
+    BlockState::air()
+}
+
+fn stone_state() -> BlockState {
+    BlockState::new(stone())
+}
+
+fn place_event(world: &WorldId, pos: BlockPos, player: PlayerId) -> BlockPlaceEvent {
+    BlockPlaceEvent {
+        pos,
+        world: world.clone(),
+        block: stone_state(),
+        replaced_state: air(),
+        player,
+        hand: EquipmentSlot::Hand,
+        cancelled: false,
+    }
+}
+
+fn break_event(world: &WorldId, pos: BlockPos, player: PlayerId) -> BlockBreakEvent {
+    BlockBreakEvent {
+        pos,
+        world: world.clone(),
+        block: stone_state(),
+        player,
+        drop_items: true,
+        exp_to_drop: 0,
+        cancelled: false,
+    }
+}
+
+#[test]
+fn live_block_events_roll_back_undo_and_restore() -> SdkResult<()> {
+    let mut rig = Rig::new("blocks")?;
+    let placed = BlockPos::new(10, 64, 10);
+    let broken = BlockPos::new(11, 64, 10);
+
+    rig.set_block(placed, stone_state());
+    let mut place = place_event(&rig.world, placed, rig.player);
+    dispatch_event(&mut rig.host, &mut place)?;
+
+    rig.set_block(broken, stone_state());
+    let mut break_event = break_event(&rig.world, broken, rig.player);
+    dispatch_event(&mut rig.host, &mut break_event)?;
+    rig.set_block(broken, air());
+    rig.flush();
+
+    assert_eq!(rig.block(placed).material, stone());
+    assert_eq!(rig.block(broken).material, MaterialId::AIR);
+
+    let messages = rig.run_ok("/co rollback");
+    assert!(
+        messages.iter().any(|line| line.contains("Rolled back")),
+        "{messages:?}"
+    );
+    assert_eq!(rig.block(placed).material, MaterialId::AIR);
+    assert_eq!(rig.block(broken).material, stone());
+
+    let messages = rig.run_ok("/co undo");
+    assert!(
+        messages.iter().any(|line| line.contains("Undid rollback")),
+        "{messages:?}"
+    );
+    assert_eq!(rig.block(placed).material, stone());
+    assert_eq!(rig.block(broken).material, MaterialId::AIR);
+
+    let messages = rig.run_ok("/co restore");
+    assert!(
+        messages.iter().any(|line| line.contains("Restored")),
+        "{messages:?}"
+    );
+    assert_eq!(rig.block(placed).material, stone());
+    assert_eq!(rig.block(broken).material, MaterialId::AIR);
+
+    rig.teardown()
+}
+
+#[test]
+fn live_container_clicks_and_open_close_roll_back() -> SdkResult<()> {
+    let clicked = BlockPos::new(20, 64, 20);
+    let closed = BlockPos::new(21, 64, 20);
+    let diamond = MaterialId::parse("minecraft:diamond")?;
+    let chest = |amount: u8| -> SdkResult<Inventory> {
+        let mut inventory = Inventory::new(InventoryKind::Chest(3));
+        inventory.set(0, Some(ItemStack::new(diamond.clone(), amount)?))?;
+        Ok(inventory)
+    };
+    let mut rig = Rig::with_containers(
+        "containers",
+        vec![(clicked, chest(3)?), (closed, chest(3)?)],
+    )?;
+
+    // A live click that places one diamond: the world reflects four, the listener logs +1.
+    rig.set_container(clicked, {
+        let mut inventory = Inventory::new(InventoryKind::Chest(3));
+        inventory.set(0, Some(ItemStack::new(diamond.clone(), 4)?))?;
+        inventory
+    });
+    let mut click = InventoryClickEvent {
+        player: rig.player,
+        inventory_id: InventoryId::new(1),
+        inventory_kind: InventoryKind::Chest(3),
+        holder: Some(InventoryHolder::Block {
+            world: rig.world.clone(),
+            pos: clicked,
+        }),
+        title: None,
+        clicked_section: Some(InventorySection::Top),
+        slot: 0,
+        raw_slot: 0,
+        click: ClickType::Left,
+        action: InventoryAction::PlaceOne,
+        current_item: Some(ItemStack::new(diamond.clone(), 1)?),
+        cursor: Some(ItemStack::new(diamond.clone(), 1)?),
+        hotbar_button: None,
+        cancelled: false,
+    };
+    dispatch_event(&mut rig.host, &mut click)?;
+
+    // A live open/close that leaves one extra diamond logs the same +1 diff.
+    let mut open = InventoryOpenEvent {
+        player: rig.player,
+        inventory_id: InventoryId::new(2),
+        inventory_kind: InventoryKind::Chest(3),
+        holder: Some(InventoryHolder::Block {
+            world: rig.world.clone(),
+            pos: closed,
+        }),
+        cancelled: false,
+    };
+    dispatch_event(&mut rig.host, &mut open)?;
+    rig.set_container(closed, {
+        let mut inventory = Inventory::new(InventoryKind::Chest(3));
+        inventory.set(0, Some(ItemStack::new(diamond.clone(), 4)?))?;
+        inventory
+    });
+    let mut close = InventoryCloseEvent {
+        player: rig.player,
+        inventory_id: InventoryId::new(2),
+        inventory_kind: InventoryKind::Chest(3),
+        holder: Some(InventoryHolder::Block {
+            world: rig.world.clone(),
+            pos: closed,
+        }),
+    };
+    dispatch_event(&mut rig.host, &mut close)?;
+    rig.flush();
+
+    assert_eq!(rig.container_count(clicked, &diamond), 4);
+    assert_eq!(rig.container_count(closed, &diamond), 4);
+
+    let messages = rig.run_ok("/co rollback");
+    assert!(
+        messages.iter().any(|line| line.contains("Rolled back")),
+        "{messages:?}"
+    );
+    assert_eq!(rig.container_count(clicked, &diamond), 3);
+    assert_eq!(rig.container_count(closed, &diamond), 3);
+
+    rig.teardown()
+}
+
+#[test]
+fn live_entity_death_rolls_back_with_persistent_data() -> SdkResult<()> {
+    let mut rig = Rig::new("entities")?;
+    let pos = BlockPos::new(30, 64, 30);
+    let payload = vec![0x01, 0x02, 0xfe, 0xff];
+    let zombie = NamespacedKey::minecraft("zombie")?;
+    let entity = rig.spawn_with_data("minecraft:zombie", pos, payload.clone())?;
+    assert_eq!(rig.entity_kinds(pos), vec![zombie.to_string()]);
+
+    let mut death = EntityDeathEvent {
+        entity_id: entity,
+        entity_type: zombie.clone(),
+        drops: Vec::new(),
+        dropped_exp: 0,
+        cancelled: false,
+    };
+    dispatch_event(&mut rig.host, &mut death)?;
+    rig.remove_entity(entity);
+    rig.flush();
+    assert!(rig.entity_kinds(pos).is_empty());
+
+    let messages = rig.run_ok("/co rollback");
+    assert!(
+        messages.iter().any(|line| line.contains("Rolled back")),
+        "{messages:?}"
+    );
+    assert_eq!(rig.entity_kinds(pos), vec![zombie.to_string()]);
+    assert_eq!(rig.persistent_data(), Some(payload));
+
+    rig.teardown()
+}
+
+#[test]
+fn inspector_cancels_the_click_and_sends_the_history() -> SdkResult<()> {
+    let mut rig = Rig::new("inspector")?;
+    let pos = BlockPos::new(40, 64, 40);
+    rig.set_block(pos, stone_state());
+    let mut place = place_event(&rig.world, pos, rig.player);
+    dispatch_event(&mut rig.host, &mut place)?;
+    rig.flush();
+
+    let messages = rig.run_ok("/co i");
+    assert!(
+        messages
+            .iter()
+            .any(|line| line.contains("Inspector enabled")),
+        "{messages:?}"
+    );
+    assert!(rig.service.inspector_enabled("Steve"));
+
+    let mut interact = PlayerInteractEvent {
+        player: rig.player,
+        world: rig.world.clone(),
+        action: InteractAction::LeftClickBlock,
+        hand: EquipmentSlot::Hand,
+        clicked_block: Some(pos),
+        block_face: Some(BlockFace::Up),
+        item: None,
+        use_interacted_block: EventResult::Default,
+        use_item_in_hand: EventResult::Default,
+    };
+    dispatch_event(&mut rig.host, &mut interact)?;
+    assert!(
+        interact.is_cancelled(),
+        "the inspector must cancel the click"
+    );
+
+    let sent: Vec<String> = rig
+        .host
+        .server()
+        .mock_player(rig.player)
+        .expect("Steve is online")
+        .sent_components()
+        .iter()
+        .map(|component| component.to_plain_text())
+        .collect();
+    assert!(
+        sent.iter()
+            .any(|line| line.contains("Steve") && line.contains("stone")),
+        "inspector history missing: {sent:?}"
+    );
+
+    rig.teardown()
+}
+
+#[test]
+fn preview_can_be_cancelled_or_applied() -> SdkResult<()> {
+    let mut rig = Rig::new("preview")?;
+    let pos = BlockPos::new(50, 64, 50);
+    rig.set_block(pos, stone_state());
+    let mut place = place_event(&rig.world, pos, rig.player);
+    dispatch_event(&mut rig.host, &mut place)?;
+    rig.flush();
+
+    let messages = rig.run_ok("/co rb #preview");
+    assert!(
+        messages.iter().any(|line| line.contains("Previewing")),
+        "{messages:?}"
+    );
+    let messages = rig.run_ok("/co cancel");
+    assert!(
+        messages.iter().any(|line| line.contains("cancelled")),
+        "{messages:?}"
+    );
+    assert_eq!(rig.block(pos).material, stone());
+
+    let messages = rig.run_ok("/co rb #preview");
+    assert!(
+        messages.iter().any(|line| line.contains("Previewing")),
+        "{messages:?}"
+    );
+    let messages = rig.run_ok("/co apply");
+    assert!(
+        messages.iter().any(|line| line.contains("Rolled back")),
+        "{messages:?}"
+    );
+    assert_eq!(rig.block(pos).material, MaterialId::AIR);
+
+    rig.teardown()
+}

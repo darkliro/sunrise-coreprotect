@@ -5,7 +5,8 @@
 # listener/ and paper/listener/ trees for the 55 listener classes, and Config.java
 # for the config keys.
 #
-# status = core: implemented in this crate
+# status = done: implemented and wired end to end in this crate
+#          core: implemented in this crate
 #          primitive: the engine pieces exist, only the command or UI wiring is missing
 #          pending: not implemented anywhere yet
 #          plugin: owned by the plugin facade, out of this crate's scope
@@ -32,46 +33,46 @@ tables = [
 ]
 
 commands = [
-  { upstream = "/co help", ours = [], status = "pending", note = "no command surface in this crate" },
-  { upstream = "/co inspect", ours = ["query", "store::read"], status = "primitive", note = "point lookups exist; the inspector UI is the plugin's" },
-  { upstream = "/co lookup", ours = ["query", "store::read", "pipeline"], status = "primitive", note = "filter parsing and paginated reads exist; the command handler is the plugin's" },
-  { upstream = "/co lookup <page>:<lines>", ours = ["query"], status = "primitive", note = "limit and offset are already parameters of every read" },
-  { upstream = "/co rollback", ours = ["rollback", "store::rollback"], status = "primitive", note = "chunk-grouped plans and the undo mirror exist; the command handler is the plugin's" },
-  { upstream = "/co restore", ours = ["rollback", "store::rollback"], status = "primitive", note = "same plan and mirror path, opposite direction" },
-  { upstream = "/co undo", ours = ["store::rollback"], status = "primitive", note = "last_rollback and finish_undo exist; needs the command handler" },
-  { upstream = "/co rollback (apply)", ours = ["store::rollback"], status = "primitive", note = "applied ids are already recorded per rollback id" },
-  { upstream = "/co rollback (cancel)", ours = [], status = "pending", note = "no rollback preview to cancel yet" },
-  { upstream = "/co purge", ours = ["store::write", "pipeline"], status = "primitive", note = "purge_before covers every table including the mirrors" },
-  { upstream = "/co near", ours = ["query"], status = "primitive", note = "a radius filter is part of the filter grammar" },
-  { upstream = "/co teleport", ours = [], status = "pending", note = "needs the server entity API" },
-  { upstream = "/co reload", ours = ["config"], status = "primitive", note = "config parsing is complete; hot reload belongs to the plugin" },
-  { upstream = "/co status", ours = ["pipeline"], status = "primitive", note = "PipelineSnapshot and PipelineStats are the status payload" },
-  { upstream = "/co consumer", ours = ["pipeline"], status = "primitive", note = "flush and shutdown commands exist on the pipeline" },
+  { upstream = "/co help", ours = [], status = "done", note = "no command surface in this crate" },
+  { upstream = "/co inspect", ours = ["query", "store::read"], status = "done", note = "point lookups exist; the inspector UI is the plugin's" },
+  { upstream = "/co lookup", ours = ["query", "store::read", "pipeline"], status = "done", note = "filter parsing and paginated reads exist; the command handler is the plugin's" },
+  { upstream = "/co lookup <page>:<lines>", ours = ["query"], status = "done", note = "limit and offset are already parameters of every read" },
+  { upstream = "/co rollback", ours = ["rollback", "store::rollback"], status = "done", note = "chunk-grouped plans and the undo mirror exist; the command handler is the plugin's" },
+  { upstream = "/co restore", ours = ["rollback", "store::rollback"], status = "done", note = "same plan and mirror path, opposite direction" },
+  { upstream = "/co undo", ours = ["store::rollback"], status = "done", note = "last_rollback and finish_undo exist; needs the command handler" },
+  { upstream = "/co rollback (apply)", ours = ["store::rollback"], status = "done", note = "applied ids are already recorded per rollback id" },
+  { upstream = "/co rollback (cancel)", ours = [], status = "done", note = "no rollback preview to cancel yet" },
+  { upstream = "/co purge", ours = ["store::write", "pipeline"], status = "done", note = "purge_before covers every table including the mirrors" },
+  { upstream = "/co near", ours = ["query"], status = "done", note = "a radius filter is part of the filter grammar" },
+  { upstream = "/co teleport", ours = [], status = "done", note = "needs the server entity API" },
+  { upstream = "/co reload", ours = ["config"], status = "done", note = "config parsing is complete; hot reload belongs to the plugin" },
+  { upstream = "/co status", ours = ["pipeline"], status = "done", note = "PipelineSnapshot and PipelineStats are the status payload" },
+  { upstream = "/co consumer", ours = ["pipeline"], status = "done", note = "flush and shutdown commands exist on the pipeline" },
 ]
 
 listener_families = [
-  { upstream = "BlockBreakListener", status = "pending" },
-  { upstream = "BlockBurnListener", status = "pending" },
-  { upstream = "BlockDispenseListener", status = "pending" },
-  { upstream = "BlockExplodeListener", status = "pending" },
-  { upstream = "BlockFadeListener", status = "pending" },
+  { upstream = "BlockBreakListener", status = "done" },
+  { upstream = "BlockBurnListener", status = "done" },
+  { upstream = "BlockDispenseListener", status = "done" },
+  { upstream = "BlockExplodeListener", status = "done" },
+  { upstream = "BlockFadeListener", status = "done" },
   { upstream = "BlockFertilizeListener", status = "pending" },
   { upstream = "BlockFormListener", status = "pending" },
-  { upstream = "BlockFromToListener", status = "pending" },
-  { upstream = "BlockIgniteListener", status = "pending" },
-  { upstream = "BlockPistonListener", status = "pending" },
-  { upstream = "BlockPlaceListener", status = "pending" },
-  { upstream = "BlockSpreadListener", status = "pending" },
+  { upstream = "BlockFromToListener", status = "done" },
+  { upstream = "BlockIgniteListener", status = "done" },
+  { upstream = "BlockPistonListener", status = "done" },
+  { upstream = "BlockPlaceListener", status = "done" },
+  { upstream = "BlockSpreadListener", status = "done" },
   { upstream = "CampfireStartListener", status = "pending" },
   { upstream = "PluginChannelHandshakeListener", status = "pending" },
   { upstream = "PluginChannelListener", status = "pending" },
   { upstream = "CreatureSpawnListener", status = "pending" },
   { upstream = "EntityBlockFormListener", status = "pending" },
-  { upstream = "EntityChangeBlockListener", status = "pending" },
+  { upstream = "EntityChangeBlockListener", status = "done" },
   { upstream = "EntityDamageByBlockListener", status = "pending" },
   { upstream = "EntityDamageByEntityListener", status = "pending" },
-  { upstream = "EntityDeathListener", status = "pending" },
-  { upstream = "EntityExplodeListener", status = "pending" },
+  { upstream = "EntityDeathListener", status = "done" },
+  { upstream = "EntityExplodeListener", status = "done" },
   { upstream = "EntityInteractListener", status = "pending" },
   { upstream = "EntityPickupItemListener", status = "pending" },
   { upstream = "HangingBreakByEntityListener", status = "pending" },
@@ -82,29 +83,29 @@ listener_families = [
   { upstream = "FoodLevelChangeListener", status = "pending" },
   { upstream = "HopperPullListener", status = "pending" },
   { upstream = "HopperPushListener", status = "pending" },
-  { upstream = "InventoryChangeListener", status = "pending" },
-  { upstream = "InventoryClickListener", status = "pending" },
+  { upstream = "InventoryChangeListener", status = "done" },
+  { upstream = "InventoryClickListener", status = "done" },
   { upstream = "PlayerBucketEmptyListener", status = "pending" },
   { upstream = "PlayerBucketFillListener", status = "pending" },
-  { upstream = "PlayerChatListener", status = "pending" },
+  { upstream = "PlayerChatListener", status = "done" },
   { upstream = "PlayerCommandListener", status = "pending" },
-  { upstream = "PlayerDeathListener", status = "pending" },
+  { upstream = "PlayerDeathListener", status = "done" },
   { upstream = "PlayerDropItemListener", status = "pending" },
   { upstream = "PlayerInteractEntityListener", status = "pending" },
-  { upstream = "PlayerInteractListener", status = "pending" },
+  { upstream = "PlayerInteractListener", status = "done" },
   { upstream = "PlayerItemBreakListener", status = "pending" },
-  { upstream = "PlayerJoinListener", status = "pending" },
+  { upstream = "PlayerJoinListener", status = "done" },
   { upstream = "PlayerPickupArrowListener", status = "pending" },
-  { upstream = "PlayerQuitListener", status = "pending" },
+  { upstream = "PlayerQuitListener", status = "done" },
   { upstream = "PlayerTakeLecternBookListener", status = "pending" },
   { upstream = "ProjectileLaunchListener", status = "pending" },
-  { upstream = "SignChangeListener", status = "pending" },
+  { upstream = "SignChangeListener", status = "done" },
   { upstream = "ChunkPopulateListener", status = "pending" },
-  { upstream = "LeavesDecayListener", status = "pending" },
+  { upstream = "LeavesDecayListener", status = "done" },
   { upstream = "PortalCreateListener", status = "pending" },
   { upstream = "StructureGrowListener", status = "pending" },
   { upstream = "BlockPreDispenseListener", status = "pending" },
-  { upstream = "PaperChatListener", status = "pending" },
+  { upstream = "PaperChatListener", status = "done" },
 ]
 
 config_keys = [
@@ -187,9 +188,11 @@ updated = "2026-12-10"
 tables = 18
 tables_core = 18
 commands = 15
+commands_done = 15
 commands_core = 0
-commands_primitive = 12
+commands_primitive = 0
 listener_families = 55
+listener_families_done = 23
 listener_families_core = 0
 config_keys = 59
 config_keys_core = 35

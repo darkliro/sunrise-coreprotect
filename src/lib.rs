@@ -19,6 +19,7 @@ pub mod commands;
 pub mod config;
 pub mod inspect;
 pub mod intern;
+pub mod listeners;
 pub mod permissions;
 pub mod pipeline;
 pub mod query;
