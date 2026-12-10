@@ -1,0 +1,226 @@
+//! Player listeners: sessions, chat, deaths and the click-driven inspector.
+
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use sunrise_plugin_sdk::events::player::{
+    AsyncChatEvent, InteractAction, PlayerDeathEvent, PlayerInteractEvent, PlayerJoinEvent,
+    PlayerQuitEvent,
+};
+use sunrise_plugin_sdk::prelude::*;
+
+use super::{block_at, block_material, player_name, player_place, position, toggles};
+use crate::config::CoreProtectConfig;
+use crate::inspect::{Click, DEFAULT_PAGE_SIZE, Face, Lookup, format_inspection, inspect_target};
+use crate::pipeline::LogPipeline;
+use crate::store::{BlockRow, ContainerRow};
+use crate::types::{
+    Action, BlockRecord, EntityRecord, LogEvent, MessageRecord, SessionRecord, unix_now,
+};
+
+const QUERY_WAIT: Duration = Duration::from_millis(100);
+
+pub(crate) fn register(
+    ctx: &mut PluginContext<'_>,
+    pipeline: Arc<LogPipeline>,
+    inspector: Arc<Mutex<crate::inspect::Inspector>>,
+    config: Arc<RwLock<CoreProtectConfig>>,
+) {
+    {
+        let pipeline = Arc::clone(&pipeline);
+        let config = Arc::clone(&config);
+        ctx.subscribe::<PlayerJoinEvent>(EventPriority::Monitor, move |event, server| {
+            if !toggles(&config).player_sessions {
+                return;
+            }
+            let user = player_name(server, event.player);
+            pipeline.log(LogEvent::Session(SessionRecord::new(
+                user,
+                Action::SessionLogin,
+            )));
+        });
+    }
+
+    {
+        let pipeline = Arc::clone(&pipeline);
+        let config = Arc::clone(&config);
+        ctx.subscribe::<PlayerQuitEvent>(EventPriority::Monitor, move |event, server| {
+            if !toggles(&config).player_sessions {
+                return;
+            }
+            let user = player_name(server, event.player);
+            pipeline.log(LogEvent::Session(SessionRecord::new(
+                user,
+                Action::SessionLogout,
+            )));
+        });
+    }
+
+    {
+        let pipeline = Arc::clone(&pipeline);
+        let config = Arc::clone(&config);
+        ctx.subscribe::<AsyncChatEvent>(EventPriority::Monitor, move |event, server| {
+            if !toggles(&config).player_messages {
+                return;
+            }
+            let user = player_name(server, event.player);
+            let (world, pos) = player_place(server, event.player);
+            let record = MessageRecord::new(
+                user,
+                world,
+                pos,
+                Action::Chat,
+                event.message.to_plain_text(),
+            );
+            pipeline.log(LogEvent::Message(record));
+        });
+    }
+
+    {
+        let pipeline = Arc::clone(&pipeline);
+        let config = Arc::clone(&config);
+        ctx.subscribe::<PlayerDeathEvent>(EventPriority::Monitor, move |event, server| {
+            if !toggles(&config).entity_kills {
+                return;
+            }
+            let user = player_name(server, event.player);
+            let (world, pos) = player_place(server, event.player);
+            let record =
+                EntityRecord::new(user, world, pos, Action::EntityKill, "minecraft:player");
+            pipeline.log(LogEvent::Entity(record));
+        });
+    }
+
+    {
+        let pipeline = Arc::clone(&pipeline);
+        let inspector = Arc::clone(&inspector);
+        let config = Arc::clone(&config);
+        ctx.subscribe_cancellable::<PlayerInteractEvent>(
+            EventPriority::High,
+            true,
+            move |event, server| {
+                handle_interact(event, server, &pipeline, &inspector, &config);
+            },
+        );
+    }
+}
+
+fn handle_interact(
+    event: &mut PlayerInteractEvent,
+    server: &mut dyn ServerContext,
+    pipeline: &LogPipeline,
+    inspector: &Mutex<crate::inspect::Inspector>,
+    config: &RwLock<CoreProtectConfig>,
+) {
+    let click = match event.action {
+        InteractAction::LeftClickBlock => Click::Left,
+        InteractAction::RightClickBlock => Click::Right,
+        _ => return,
+    };
+    let Some(clicked) = event.clicked_block else {
+        return;
+    };
+    let Some(face) = event.block_face.and_then(face_of) else {
+        return;
+    };
+    let player = event.player;
+    let user = player_name(server, player);
+    let inspecting = inspector
+        .lock()
+        .map(|inspector| inspector.is_inspecting(&user))
+        .unwrap_or(false);
+    let world = event.world.to_string();
+
+    if inspecting {
+        event.set_cancelled(true);
+        let target = inspect_target(position(clicked), click, face);
+        let page_size = config
+            .read()
+            .map(|config| config.lookup_rows)
+            .unwrap_or(DEFAULT_PAGE_SIZE);
+        let rows = match target.lookup {
+            Lookup::Block => pipeline
+                .block_at(&world, target.position, page_size, 0)
+                .ok()
+                .and_then(|received| received.recv_timeout(QUERY_WAIT).ok())
+                .and_then(|result| result.ok()),
+            Lookup::Container => pipeline
+                .containers_at(&world, target.position, page_size, 0)
+                .ok()
+                .and_then(|received| received.recv_timeout(QUERY_WAIT).ok())
+                .and_then(|result| result.ok())
+                .map(|rows| rows.into_iter().map(container_row).collect()),
+        };
+        send_inspection(server, player, rows, page_size);
+        return;
+    }
+
+    let old = block_at(server, &event.world, clicked).map(|state| block_material(&state));
+    let mut record = BlockRecord::new(user, world, position(clicked), Action::Click);
+    record.old_mat = old;
+    record.new_mat = record.old_mat.clone();
+    pipeline.log(LogEvent::Block(record));
+}
+
+fn face_of(face: BlockFace) -> Option<Face> {
+    match face {
+        BlockFace::Up => Some(Face::Up),
+        BlockFace::Down => Some(Face::Down),
+        BlockFace::North => Some(Face::North),
+        BlockFace::South => Some(Face::South),
+        BlockFace::East => Some(Face::East),
+        BlockFace::West => Some(Face::West),
+        _ => None,
+    }
+}
+
+fn container_row(row: ContainerRow) -> BlockRow {
+    let (old_mat, new_mat) = if row.amount < 0 {
+        (Some(row.material.clone()), None)
+    } else {
+        (None, Some(row.material.clone()))
+    };
+    BlockRow {
+        id: row.id,
+        timestamp: row.timestamp,
+        user: row.user,
+        world: row.world,
+        pos: row.pos,
+        action: row.action,
+        old_mat,
+        old_nbt: row.item_nbt.clone(),
+        new_mat,
+        new_nbt: row.item_nbt,
+        rolled_back: row.rolled_back,
+    }
+}
+
+fn send_inspection(
+    server: &mut dyn ServerContext,
+    player: PlayerId,
+    rows: Option<Vec<BlockRow>>,
+    page_size: u32,
+) {
+    let lines = match rows {
+        Some(rows) => {
+            let view = format_inspection(&rows, unix_now(), 1, page_size);
+            let navigation = view.navigation();
+            let mut lines = view.lines;
+            if let Some(navigation) = navigation {
+                lines.push(navigation);
+            }
+            lines
+        }
+        None => Vec::new(),
+    };
+    let lines = if lines.is_empty() {
+        vec!["CoreProtect: no data found.".to_owned()]
+    } else {
+        lines
+    };
+    server.with_player(player, &mut |view| {
+        for line in &lines {
+            view.send_component(&Component::text(line.clone()));
+        }
+    });
+}
