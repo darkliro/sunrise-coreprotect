@@ -54,8 +54,8 @@ Built against [`sunrise-plugin-sdk`](https://github.com/darkliro/sunrise-plugin-
 | Registered service | `Arc<CoreProtectService>` (`ctx.register_service`) |
 | `soft_depends` | `sunrise-worldedit` |
 | Command | `/co` |
-| Config | `<world root>/suntps.toml`, `[coreprotect]` section |
-| Database | `suntps/coreprotect.db` by default |
+| Config | `<world root>/coreprotect.toml`, `[coreprotect]` section |
+| Database | `coreprotect/coreprotect.db` by default |
 
 The path dependency in `Cargo.toml` requires `sunrise-plugin-sdk ^3.7.0`; `Cargo.lock` pins 3.7.0,
 and the plugin advertises API 3.7.
@@ -115,12 +115,12 @@ reaches a node the table names explicitly. `coreprotect.networking`, which gates
 
 ## Configuration
 
-`<world root>/suntps.toml`:
+`<world root>/coreprotect.toml`:
 
 ```toml
 [coreprotect]
 enabled = true
-database = "suntps/coreprotect.db"
+database = "coreprotect/coreprotect.db"
 blacklist = "blacklist.txt"
 batch_ms = 500
 batch_events = 1000
@@ -151,6 +151,9 @@ container_transactions = true
 
 `[coreprotect.permissions]` holds the minimum levels, and `[coreprotect.worlds."<dimension id>"]`
 overrides per-world budgets. A misspelled key is refused rather than silently ignored.
+
+The old `suntps.toml` name and a legacy `suntps/coreprotect.db` are still read when the
+`coreprotect` path is absent, so an upgrade keeps its existing configuration and history.
 
 ## Persistence and rollback
 

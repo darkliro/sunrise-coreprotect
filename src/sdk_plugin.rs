@@ -1,4 +1,4 @@
-//! `sunrise-plugin-sdk` v3.6.0 host binding for the CoreProtect engine.
+//! `sunrise-plugin-sdk` v3.7.0 host binding for the CoreProtect engine.
 //!
 //! [`CoreProtectPlugin`] owns the one [`LogPipeline`] a server runs and registers the `/co`
 //! command tree; [`CoreProtectService`] is the shared handle listeners and commands use. All
@@ -43,7 +43,11 @@ use crate::types::{Action, LogEvent, Position, RecordId, Timestamp, unix_now};
 pub const PLUGIN_NAME: &str = "sunrise-coreprotect";
 
 /// The config file the `[coreprotect]` section is read from.
-pub const CONFIG_PATH: &str = "suntps.toml";
+pub const CONFIG_PATH: &str = "coreprotect.toml";
+/// The pre-rename config name, read only when [`CONFIG_PATH`] is absent.
+pub const LEGACY_CONFIG_PATH: &str = "suntps.toml";
+/// The pre-rename database directory, used only when the new file is absent.
+pub const LEGACY_DATABASE_DIR: &str = "suntps";
 
 /// A `/co rollback` or `/co restore` waiting for `/co apply` or `/co cancel`.
 #[derive(Clone, Debug)]
@@ -145,6 +149,12 @@ impl CoreProtectService {
         std::fs::create_dir_all(&data_dir)
             .map_err(|error| format!("create {}: {error}", data_dir.display()))?;
         let database = data_dir.join("coreprotect.db");
+        let legacy = data_dir.join(LEGACY_DATABASE_DIR).join("coreprotect.db");
+        let database = if !database.exists() && legacy.exists() {
+            legacy
+        } else {
+            database
+        };
         let store = SqliteStore::open(&database).map_err(|error| error.to_string())?;
         let pipeline = LogPipeline::start(store, config.pipeline_config());
         Ok(Self::build(data_dir, database, config, pipeline))
@@ -1048,7 +1058,11 @@ fn apply_items(
 pub fn load_config(store: &dyn ConfigStore) -> CoreProtectConfig {
     let raw = match store.load_raw(CONFIG_PATH) {
         Ok(Some(raw)) => raw,
-        _ => return CoreProtectConfig::default(),
+        Ok(None) => match store.load_raw(LEGACY_CONFIG_PATH) {
+            Ok(Some(raw)) => raw,
+            _ => return CoreProtectConfig::default(),
+        },
+        Err(_) => return CoreProtectConfig::default(),
     };
     #[derive(Deserialize)]
     struct Root {
@@ -1251,6 +1265,36 @@ mod tests {
         assert_eq!(parse_nbt_damage("{CustomName:'a,Damage:2'}"), None);
         assert_eq!(parse_nbt_damage("{}"), None);
         assert_eq!(parse_nbt_damage("Damaged:4"), None);
+    }
+
+    #[test]
+    fn config_falls_back_to_the_legacy_suntps_name() {
+        use std::collections::BTreeMap;
+        use sunrise_plugin_sdk::config::MemoryConfigStore;
+
+        let legacy = BTreeMap::from([(
+            LEGACY_CONFIG_PATH.to_owned(),
+            "[coreprotect]\nmax_radius = 42\n".to_owned(),
+        )]);
+        assert_eq!(
+            load_config(&MemoryConfigStore::with_entries(legacy)).max_radius,
+            42
+        );
+
+        let both = BTreeMap::from([
+            (
+                CONFIG_PATH.to_owned(),
+                "[coreprotect]\nmax_radius = 7\n".to_owned(),
+            ),
+            (
+                LEGACY_CONFIG_PATH.to_owned(),
+                "[coreprotect]\nmax_radius = 42\n".to_owned(),
+            ),
+        ]);
+        assert_eq!(
+            load_config(&MemoryConfigStore::with_entries(both)).max_radius,
+            7
+        );
     }
 
     #[test]

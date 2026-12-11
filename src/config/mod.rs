@@ -1,4 +1,4 @@
-//! The `[coreprotect]` section of `suntps.toml`.
+//! The `[coreprotect]` section of `coreprotect.toml`.
 //!
 //! The section is split by ownership so each part can grow without moving the others:
 //!
@@ -81,7 +81,7 @@ impl Default for CoreProtectConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            database: "suntps/coreprotect.db".to_owned(),
+            database: "coreprotect/coreprotect.db".to_owned(),
             blacklist: None,
             batch_ms: 500,
             batch_events: 1_000,

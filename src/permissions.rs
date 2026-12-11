@@ -318,7 +318,7 @@ impl Family {
 }
 
 impl Node {
-    /// The node a routed `/co` subcommand names, given the id after `suntps.co.`.
+    /// The node a routed `/co` subcommand names, given the id after `coreprotect.co.`.
     ///
     /// `inspect.page` maps to `Inspect`; `undo` has no node of its own and returns `None` (the
     /// handler uses [`Levels::undo_level`] for it).
