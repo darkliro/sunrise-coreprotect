@@ -740,11 +740,111 @@ fn restoration_stack(material: MaterialId, amount: u8, nbt: Option<&str>) -> Opt
     Some(stack)
 }
 
-/// Read the integer after `Damage:` out of a `{Damage:5,...}` NBT snapshot.
+/// Read the top-level `Damage` key out of an SNBT snapshot such as `{Damage:5s,...}`.
+///
+/// The key must start a compound entry (`{` or `,` at the root) and be spelled exactly `Damage`,
+/// so `FooDamage`, a nested `display.Name` containing `Damage:` or a quoted string cannot match.
 fn parse_nbt_damage(nbt: &str) -> Option<u32> {
-    let rest = nbt.split("Damage:").nth(1)?;
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    digits.parse().ok()
+    let bytes = nbt.as_bytes();
+    let mut depth = 0usize;
+    let mut root: Option<u8> = None;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if let Some(active) = quote {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == active {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'"' | b'\'' => quote = Some(byte),
+            b'{' | b'[' => {
+                if depth == 0 {
+                    root = Some(byte);
+                }
+                depth += 1;
+                if depth == 1
+                    && byte == b'{'
+                    && let Some(damage) = damage_at(nbt, index + 1)
+                {
+                    return Some(damage);
+                }
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            b',' if depth == 1 && root == Some(b'{') => {
+                if let Some(damage) = damage_at(nbt, index + 1) {
+                    return Some(damage);
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Parses one compound entry starting at `start` when its key is `Damage`.
+fn damage_at(nbt: &str, start: usize) -> Option<u32> {
+    let bytes = nbt.as_bytes();
+    let mut index = start;
+    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+        index += 1;
+    }
+    let key_start;
+    let key_end;
+    match bytes.get(index) {
+        Some(&quote @ (b'"' | b'\'')) => {
+            key_start = index + 1;
+            let mut end = key_start;
+            while end < bytes.len() && bytes[end] != quote {
+                end += 1;
+            }
+            if end >= bytes.len() {
+                return None;
+            }
+            key_end = end;
+            index = end + 1;
+        }
+        _ => {
+            key_start = index;
+            while index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric()
+                    || matches!(bytes[index], b'_' | b'-' | b'.' | b'+'))
+            {
+                index += 1;
+            }
+            key_end = index;
+        }
+    }
+    if nbt.get(key_start..key_end)? != "Damage" {
+        return None;
+    }
+    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+        index += 1;
+    }
+    if bytes.get(index) != Some(&b':') {
+        return None;
+    }
+    index += 1;
+    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+        index += 1;
+    }
+    let digits = index;
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        index += 1;
+    }
+    if index == digits {
+        return None;
+    }
+    nbt.get(digits..index)?.parse().ok()
 }
 
 fn apply_containers(
@@ -1133,6 +1233,24 @@ mod tests {
         assert_eq!(meta.name, PLUGIN_NAME);
         assert_eq!(meta.api_version, Some(ApiVersion::new(3, 7)));
         assert_eq!(meta.soft_depends, vec!["sunrise-worldedit".to_owned()]);
+    }
+
+    #[test]
+    fn damage_parsing_is_anchored_to_the_key() {
+        assert_eq!(parse_nbt_damage("{Damage:5}"), Some(5));
+        assert_eq!(parse_nbt_damage("{Damage:5s}"), Some(5));
+        assert_eq!(parse_nbt_damage("{RepairCost:3, Damage:7}"), Some(7));
+        assert_eq!(
+            parse_nbt_damage("{display:{Name:\"Damage:9\"},Damage:3}"),
+            Some(3)
+        );
+
+        assert_eq!(parse_nbt_damage("{FooDamage:4}"), None);
+        assert_eq!(parse_nbt_damage("{display:{Damage:4}}"), None);
+        assert_eq!(parse_nbt_damage("{Damage:\"5\"}"), None);
+        assert_eq!(parse_nbt_damage("{CustomName:'a,Damage:2'}"), None);
+        assert_eq!(parse_nbt_damage("{}"), None);
+        assert_eq!(parse_nbt_damage("Damaged:4"), None);
     }
 
     #[test]
