@@ -56,16 +56,16 @@ listener_families = [
   { upstream = "BlockDispenseListener", status = "done" },
   { upstream = "BlockExplodeListener", status = "done" },
   { upstream = "BlockFadeListener", status = "done" },
-  { upstream = "BlockFertilizeListener", status = "pending", note = "no BlockFertilizeEvent in SDK v3.6.0; BlockGrowEvent logs the growth but not the fertilizing actor" },
-  { upstream = "BlockFormListener", status = "pending", note = "no BlockFormEvent in SDK v3.6.0" },
+  { upstream = "BlockFertilizeListener", status = "done", note = "BlockFertilizeEvent (SDK v3.7.0) logs every grown block as block-place with the player or #bonemeal" },
+  { upstream = "BlockFormListener", status = "done", note = "BlockFormEvent (SDK v3.7.0) logs obsidian/cobblestone/concrete formation under liquid-tracking as #liquid" },
   { upstream = "BlockFromToListener", status = "done" },
   { upstream = "BlockIgniteListener", status = "done" },
   { upstream = "BlockPistonListener", status = "done" },
   { upstream = "BlockPlaceListener", status = "done" },
   { upstream = "BlockSpreadListener", status = "done" },
-  { upstream = "CampfireStartListener", status = "pending", note = "no CampfireStartEvent in SDK v3.6.0" },
-  { upstream = "PluginChannelHandshakeListener", status = "pending", note = "no plugin-channel event in SDK v3.6.0" },
-  { upstream = "PluginChannelListener", status = "pending", note = "no plugin-channel event in SDK v3.6.0" },
+  { upstream = "CampfireStartListener", status = "done", note = "CampfireStartEvent (SDK v3.7.0) logs the consumed item as an item remove when a player lit the campfire" },
+  { upstream = "PluginChannelHandshakeListener", status = "done", note = "PluginMessageEvent plus send_plugin_message (SDK v3.7.0) validate coreprotect:handshake protocol 1 and coreprotect.networking" },
+  { upstream = "PluginChannelListener", status = "done", note = "the coreprotect:data payload encoder and sender (rows, info, messages, usernames) follow the Java DataOutputStream layout, gated by the handshake" },
   { upstream = "CreatureSpawnListener", status = "done", note = "spawned through CreatureSpawnEvent" },
   { upstream = "EntityBlockFormListener", status = "done", note = "covered by EntityChangeBlockEvent" },
   { upstream = "EntityChangeBlockListener", status = "done" },
@@ -81,8 +81,8 @@ listener_families = [
   { upstream = "ArmorStandManipulateListener", status = "done", note = "PlayerArmorStandManipulateEvent" },
   { upstream = "CraftItemListener", status = "done", note = "CraftItemEvent, item-transactions toggle" },
   { upstream = "FoodLevelChangeListener", status = "done", note = "FoodLevelChangeEvent, item-transactions toggle" },
-  { upstream = "HopperPullListener", status = "pending", note = "InventoryMoveItemEvent carries no holder or position, so hopper rows cannot be located" },
-  { upstream = "HopperPushListener", status = "pending", note = "InventoryMoveItemEvent carries no holder or position, so hopper rows cannot be located" },
+  { upstream = "HopperPullListener", status = "done", note = "InventoryMoveItemEvent now carries both holders and slots (SDK v3.7.0); pulls log the source remove and hopper add" },
+  { upstream = "HopperPushListener", status = "done", note = "InventoryMoveItemEvent now carries both holders and slots (SDK v3.7.0); pushes log the hopper remove and destination add" },
   { upstream = "InventoryChangeListener", status = "done" },
   { upstream = "InventoryClickListener", status = "done" },
   { upstream = "PlayerBucketEmptyListener", status = "done", note = "PlayerBucketEmptyEvent, buckets toggle" },
@@ -93,14 +93,14 @@ listener_families = [
   { upstream = "PlayerDropItemListener", status = "done", note = "PlayerDropItemEvent, item-drops toggle" },
   { upstream = "PlayerInteractEntityListener", status = "done", note = "PlayerInteractEntityEvent, click rows" },
   { upstream = "PlayerInteractListener", status = "done" },
-  { upstream = "PlayerItemBreakListener", status = "pending", note = "no PlayerItemBreakEvent in SDK v3.6.0" },
+  { upstream = "PlayerItemBreakListener", status = "done", note = "PlayerItemBreakEvent (SDK v3.7.0) logs the broken item as an item remove under item-transactions" },
   { upstream = "PlayerJoinListener", status = "done" },
-  { upstream = "PlayerPickupArrowListener", status = "pending", note = "no arrow-specific pickup event in SDK v3.6.0" },
+  { upstream = "PlayerPickupArrowListener", status = "done", note = "PlayerPickupArrowEvent (SDK v3.7.0) logs the arrow item pickup under item-pickups" },
   { upstream = "PlayerQuitListener", status = "done" },
-  { upstream = "PlayerTakeLecternBookListener", status = "pending", note = "no lectern take event in SDK v3.6.0" },
+  { upstream = "PlayerTakeLecternBookListener", status = "done", note = "PlayerTakeLecternBookEvent (SDK v3.7.0) logs the lectern container remove with item metadata" },
   { upstream = "ProjectileLaunchListener", status = "done", note = "ProjectileLaunchEvent, entity-kills toggle" },
   { upstream = "SignChangeListener", status = "done" },
-  { upstream = "ChunkPopulateListener", status = "pending", note = "ChunkPopulateEvent carries only the chunk, no block diff to log" },
+  { upstream = "ChunkPopulateListener", status = "done", note = "matches upstream: records chunk population timestamps in memory for unknown-logging gating; it writes no rows" },
   { upstream = "LeavesDecayListener", status = "done" },
   { upstream = "PortalCreateListener", status = "done", note = "PortalCreateEvent, portals toggle" },
   { upstream = "StructureGrowListener", status = "done", note = "covered by BlockGrowEvent" },
@@ -192,7 +192,7 @@ commands_done = 15
 commands_core = 0
 commands_primitive = 0
 listener_families = 55
-listener_families_done = 44
+listener_families_done = 55
 listener_families_core = 0
 config_keys = 59
 config_keys_core = 36

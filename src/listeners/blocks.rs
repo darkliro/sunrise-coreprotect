@@ -4,8 +4,9 @@ use std::sync::{Arc, RwLock};
 
 use sunrise_plugin_sdk::events::block::{
     BlockBreakEvent, BlockBurnEvent, BlockDispenseEvent, BlockExplodeEvent, BlockFadeEvent,
-    BlockFromToEvent, BlockGrowEvent, BlockIgniteEvent, BlockPistonExtendEvent,
-    BlockPistonRetractEvent, BlockPlaceEvent, BlockSpreadEvent, LeavesDecayEvent, SignChangeEvent,
+    BlockFertilizeEvent, BlockFormEvent, BlockFromToEvent, BlockGrowEvent, BlockIgniteEvent,
+    BlockPistonExtendEvent, BlockPistonRetractEvent, BlockPlaceEvent, BlockSpreadEvent,
+    CampfireStartEvent, LeavesDecayEvent, SignChangeEvent,
 };
 use sunrise_plugin_sdk::events::player::{PlayerBucketEmptyEvent, PlayerBucketFillEvent};
 use sunrise_plugin_sdk::events::world::{PortalCreateEvent, PortalCreateReason};
@@ -14,7 +15,7 @@ use sunrise_plugin_sdk::prelude::*;
 use super::{block_at, block_material, log, player_name, position, toggles};
 use crate::config::CoreProtectConfig;
 use crate::pipeline::LogPipeline;
-use crate::types::{Action, BlockRecord, ContainerRecord, LogEvent, MessageRecord};
+use crate::types::{Action, BlockRecord, ContainerRecord, ItemRecord, LogEvent, MessageRecord};
 
 pub(crate) fn register(
     ctx: &mut PluginContext<'_>,
@@ -458,6 +459,104 @@ pub(crate) fn register(
                     record.new_mat = Some(material.to_owned());
                     log(server, &pipeline, LogEvent::Block(record));
                 }
+            },
+        );
+    }
+
+    {
+        let pipeline = Arc::clone(&pipeline);
+        let config = Arc::clone(&config);
+        ctx.subscribe_cancellable::<BlockFertilizeEvent>(
+            EventPriority::Monitor,
+            true,
+            move |event, server| {
+                let toggles = toggles(&config);
+                if !toggles.block_place {
+                    return;
+                }
+                let clicked = block_material(&event.block);
+                if clicked.contains("sapling") && !toggles.tree_growth {
+                    return;
+                }
+                if clicked.contains("mushroom") && !toggles.mushroom_growth {
+                    return;
+                }
+                let user = event
+                    .player
+                    .map(|player| player_name(server, player))
+                    .unwrap_or_else(|| "#bonemeal".to_owned());
+                for (pos, state) in &event.blocks {
+                    let mut record = BlockRecord::new(
+                        user.clone(),
+                        event.world.to_string(),
+                        position(*pos),
+                        Action::BlockPlace,
+                    );
+                    record.old_mat =
+                        block_at(server, &event.world, *pos).map(|state| block_material(&state));
+                    record.new_mat = Some(block_material(state));
+                    log(server, &pipeline, LogEvent::Block(record));
+                }
+            },
+        );
+    }
+
+    {
+        let pipeline = Arc::clone(&pipeline);
+        let config = Arc::clone(&config);
+        ctx.subscribe_cancellable::<BlockFormEvent>(
+            EventPriority::Monitor,
+            true,
+            move |event, server| {
+                if !toggles(&config).liquid_tracking {
+                    return;
+                }
+                let old = block_material(&event.old_state);
+                let new = block_material(&event.new_state);
+                let formed = new.ends_with(":obsidian")
+                    || new.ends_with(":cobblestone")
+                    || (old.ends_with("_concrete_powder") && new.ends_with("_concrete"));
+                if !formed {
+                    return;
+                }
+                let mut record = BlockRecord::new(
+                    "#liquid",
+                    event.world.to_string(),
+                    position(event.pos),
+                    Action::BlockPlace,
+                );
+                record.old_mat = Some(old);
+                record.new_mat = Some(new);
+                log(server, &pipeline, LogEvent::Block(record));
+            },
+        );
+    }
+
+    {
+        let pipeline = Arc::clone(&pipeline);
+        let config = Arc::clone(&config);
+        ctx.subscribe_cancellable::<CampfireStartEvent>(
+            EventPriority::Monitor,
+            true,
+            move |event, server| {
+                let toggles = toggles(&config);
+                if !(toggles.item_transactions && toggles.item_drops) {
+                    return;
+                }
+                let Some(player) = event.player else {
+                    return;
+                };
+                let user = player_name(server, player);
+                let mut record = ItemRecord::new(
+                    user,
+                    event.world.to_string(),
+                    position(event.pos),
+                    Action::ItemRemove,
+                    event.source.material.to_string(),
+                    -1,
+                );
+                record.item_nbt = super::item_nbt(&event.source);
+                log(server, &pipeline, LogEvent::Item(record));
             },
         );
     }

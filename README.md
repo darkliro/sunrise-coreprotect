@@ -3,7 +3,7 @@
 A first-party, [CoreProtect](https://github.com/PlayPro/CoreProtect) 22.4-parity block,
 container and entity logger for [Sunrise](https://playsunrise.net/docs/modding) servers,
 written in Rust against [`sunrise-plugin-sdk`](https://github.com/darkliro/sunrise-plugin-sdk)
-v3.6.0.
+v3.7.0.
 
 The crate owns the whole engine: the SQLite schema and migrations, the bounded async write
 pipeline, the moderator filter grammar, the rollback planner, the listener wiring and the `/co`
@@ -22,11 +22,11 @@ engine is testable without a running server.
 - **15 `/co` commands** plus `network-debug` — inspect, lookup, rollback, restore, undo, preview
   apply/cancel, purge, near, status, reload, consumer control, teleport, page and help, with the
   CoreProtect aliases (`i`, `l`, `rb`, `rs`, `pg`, `tp`).
-- **44/55 listener families** — blocks, fluids, fire, explosions, pistons, containers, hoppers,
-  signs, chat, commands, sessions, usernames, kills, spawns, drops, pickups, crafting, food and
-  hanging entities. The eleven refusals (for example `BlockFertilize`, `BlockForm`, hopper
-  push/pull location and lectern take) are documented as SDK gaps in
-  [`PARITY_LEDGER.toml`](PARITY_LEDGER.toml).
+- **55/55 listener families** — blocks, fluids, fire, explosions, pistons, containers, hoppers,
+  signs, chat, commands, sessions, usernames, kills, spawns, drops, pickups, crafting, food,
+  hanging entities, bone-meal growth, block formation, campfires, item breakage, arrow pickups,
+  lectern books, chunk population and the `coreprotect:handshake`/`data` client channel. Every
+  family is mapped in [`PARITY_LEDGER.toml`](PARITY_LEDGER.toml).
 - **Pseudo-users** — `#tnt`, `#creeper`, `#lava`, `#water` and the other environment actors are
   logged and filterable as users.
 - **Granular permissions** — real `coreprotect.*` permission nodes plus a `[coreprotect.permissions]`
@@ -47,15 +47,15 @@ Built against [`sunrise-plugin-sdk`](https://github.com/darkliro/sunrise-plugin-
 |---|---|
 | `Plugin` struct | `CoreProtectPlugin` |
 | Manifest name | `sunrise-coreprotect` |
-| Declared API version | `ApiVersion::new(3, 6)` |
+| Declared API version | `ApiVersion::new(3, 7)` |
 | Registered service | `Arc<CoreProtectService>` (`ctx.register_service`) |
 | `soft_depends` | `sunrise-worldedit` |
 | Command | `/co` |
 | Config | `<world root>/suntps.toml`, `[coreprotect]` section |
 | Database | `suntps/coreprotect.db` by default |
 
-The path dependency in `Cargo.toml` requires `sunrise-plugin-sdk ^3.6.0`; `Cargo.lock` pins 3.6.0,
-and the plugin advertises API 3.6.
+The path dependency in `Cargo.toml` requires `sunrise-plugin-sdk ^3.7.0`; `Cargo.lock` pins 3.7.0,
+and the plugin advertises API 3.7.
 
 On enable the plugin reads `[coreprotect]`, opens the SQLite store, loads `blacklist.txt`, starts
 the pipeline worker, registers the service and `/co`, and subscribes every listener family. On
@@ -195,7 +195,7 @@ cargo fmt --check
 
 The suite covers the schema and migrations, the async pipeline and drop accounting, the filter
 grammar and generated SQL, rollback planning and the undo mirror, the interning tables, the
-listener families, permissions and blacklist parsing, and the SDK v3.6.0 enable/disable lifecycle
+listener families, permissions and blacklist parsing, and the SDK v3.7.0 enable/disable lifecycle
 through the real `PluginManager` and `LiveServerHost`.
 
 ## License

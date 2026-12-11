@@ -1,4 +1,4 @@
-//! End-to-end fidelity proof for `sunrise-coreprotect` on SDK v3.6.0.
+//! End-to-end fidelity proof for `sunrise-coreprotect` on SDK v3.7.0.
 //!
 //! Every case runs through the real `PluginManager` + `LiveServerHost`: live events are
 //! dispatched on the bus, the pipeline flushes to SQLite, `/co` commands mutate the world, and
@@ -15,20 +15,26 @@ use sunrise_plugin_sdk::block_data::BlockFace;
 use sunrise_plugin_sdk::entity::{EntityId, EquipmentSlot, SpawnReason};
 use sunrise_plugin_sdk::error::SdkResult;
 use sunrise_plugin_sdk::event::{Cancellable, dispatch_event};
-use sunrise_plugin_sdk::events::block::{BlockBreakEvent, BlockPlaceEvent};
+use sunrise_plugin_sdk::events::block::{
+    BlockBreakEvent, BlockFertilizeEvent, BlockFormEvent, BlockPlaceEvent, CampfireStartEvent,
+};
 use sunrise_plugin_sdk::events::entity::{
     CreatureSpawnEvent, EntityDeathEvent, EntityPickupItemEvent, FoodLevelChangeEvent,
     ProjectileLaunchEvent,
 };
 use sunrise_plugin_sdk::events::inventory::{
-    CraftItemEvent, InventoryClickEvent, InventoryCloseEvent, InventoryOpenEvent,
+    CraftItemEvent, InventoryClickEvent, InventoryCloseEvent, InventoryMoveItemEvent,
+    InventoryOpenEvent,
 };
 use sunrise_plugin_sdk::events::misc::{HangingBreakCause, HangingBreakEvent, HangingPlaceEvent};
 use sunrise_plugin_sdk::events::player::{
     InteractAction, PlayerBucketEmptyEvent, PlayerBucketFillEvent, PlayerCommandPreprocessEvent,
-    PlayerDropItemEvent, PlayerInteractEntityEvent, PlayerInteractEvent,
+    PlayerDropItemEvent, PlayerInteractEntityEvent, PlayerInteractEvent, PlayerItemBreakEvent,
+    PlayerPickupArrowEvent, PlayerQuitEvent, PlayerTakeLecternBookEvent, PluginMessageEvent,
 };
-use sunrise_plugin_sdk::events::world::{PortalCreateEvent, PortalCreateReason};
+use sunrise_plugin_sdk::events::world::{
+    ChunkPopulateEvent, PortalCreateEvent, PortalCreateReason,
+};
 use sunrise_plugin_sdk::identity::{InventoryId, PlayerId, PlayerRef, WorldId};
 use sunrise_plugin_sdk::inventory::{
     ClickType, Inventory, InventoryAction, InventoryHolder, InventoryKind, InventorySection,
@@ -41,9 +47,10 @@ use sunrise_plugin_sdk::permission::{MapPermissionProvider, Tristate};
 use sunrise_plugin_sdk::player::MockPlayer;
 use sunrise_plugin_sdk::plugin::CommandResult;
 use sunrise_plugin_sdk::prelude::*;
-use sunrise_plugin_sdk::spatial::{BlockPos, Location, Vec3};
+use sunrise_plugin_sdk::spatial::{BlockPos, ChunkPos, Location, Vec3};
 use sunrise_plugin_sdk::world::{BlockState, MockWorld};
 
+use sunrise_coreprotect::listeners::channel::{self, ChannelMessage, InfoPayload};
 use sunrise_coreprotect::types::{Action, BlockRecord, LogEvent, Position};
 
 struct TempDir {
@@ -1139,6 +1146,243 @@ fn rollback_query_errors_are_reported_instead_of_partially_rolled_back() -> SdkR
         rig.block(pos).material,
         stone(),
         "partial rollback wrote the world"
+    );
+
+    rig.teardown()
+}
+
+fn push_utf(out: &mut Vec<u8>, value: &str) {
+    let len = u16::try_from(value.len()).unwrap_or(u16::MAX);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&value.as_bytes()[..usize::from(len)]);
+}
+
+#[test]
+fn listener_parity_55_families_log_their_rows() -> SdkResult<()> {
+    let mut rig = Rig::new("listener-parity-55")?;
+    let world = rig.world.clone();
+    let player = rig.player;
+
+    let wheat = BlockState::new(MaterialId::parse("minecraft:wheat")?);
+    let mut fertilize = BlockFertilizeEvent {
+        pos: BlockPos::new(10, 63, 10),
+        world: world.clone(),
+        block: wheat.clone(),
+        player: Some(player),
+        item: Some(ItemStack::new(
+            MaterialId::parse("minecraft:bone_meal")?,
+            1,
+        )?),
+        blocks: vec![(BlockPos::new(10, 64, 10), wheat)],
+        cancelled: false,
+    };
+    dispatch_event(&mut rig.host, &mut fertilize)?;
+
+    let mut form = BlockFormEvent {
+        pos: BlockPos::new(11, 64, 10),
+        world: world.clone(),
+        old_state: BlockState::new(MaterialId::parse("minecraft:lava")?),
+        new_state: BlockState::new(MaterialId::parse("minecraft:cobblestone")?),
+        cancelled: false,
+    };
+    dispatch_event(&mut rig.host, &mut form)?;
+
+    let mut campfire = CampfireStartEvent {
+        pos: BlockPos::new(12, 64, 10),
+        world: world.clone(),
+        source: ItemStack::new(MaterialId::parse("minecraft:oak_log")?, 1)?,
+        player: Some(player),
+        cancelled: false,
+    };
+    dispatch_event(&mut rig.host, &mut campfire)?;
+
+    let hopper_pos = BlockPos::new(20, 64, 10);
+    let chest_pos = BlockPos::new(20, 64, 11);
+    let hopper_holder = Some(InventoryHolder::Block {
+        world: world.clone(),
+        pos: hopper_pos,
+    });
+    let chest_holder = Some(InventoryHolder::Block {
+        world: world.clone(),
+        pos: chest_pos,
+    });
+    let moved = ItemStack::new(MaterialId::parse("minecraft:iron_ingot")?, 3)?;
+
+    let mut push = InventoryMoveItemEvent {
+        source_kind: InventoryKind::Hopper,
+        destination_kind: InventoryKind::Chest(3),
+        item: moved.clone(),
+        source_holder: hopper_holder.clone(),
+        destination_holder: chest_holder.clone(),
+        source_slot: Some(0),
+        destination_slot: Some(2),
+        cancelled: false,
+    };
+    dispatch_event(&mut rig.host, &mut push)?;
+
+    let mut pull = InventoryMoveItemEvent {
+        source_kind: InventoryKind::Chest(3),
+        destination_kind: InventoryKind::Hopper,
+        item: moved,
+        source_holder: chest_holder,
+        destination_holder: hopper_holder,
+        source_slot: Some(2),
+        destination_slot: Some(0),
+        cancelled: false,
+    };
+    dispatch_event(&mut rig.host, &mut pull)?;
+
+    let mut item_break = PlayerItemBreakEvent {
+        player,
+        item: ItemStack::new(MaterialId::parse("minecraft:diamond_pickaxe")?, 1)?,
+    };
+    dispatch_event(&mut rig.host, &mut item_break)?;
+
+    let mut arrow_pickup = PlayerPickupArrowEvent {
+        player,
+        arrow: EntityId::new(4242),
+        item: ItemStack::new(MaterialId::parse("minecraft:arrow")?, 2)?,
+        cancelled: false,
+    };
+    dispatch_event(&mut rig.host, &mut arrow_pickup)?;
+
+    let lectern_pos = BlockPos::new(13, 64, 10);
+    let mut lectern = PlayerTakeLecternBookEvent {
+        player,
+        world: world.clone(),
+        pos: lectern_pos,
+        book: ItemStack::new(MaterialId::parse("minecraft:writable_book")?, 1)?,
+        cancelled: false,
+    };
+    dispatch_event(&mut rig.host, &mut lectern)?;
+
+    let chunk = ChunkPos::new(3, -4);
+    let mut populate = ChunkPopulateEvent::new(world.clone(), chunk);
+    dispatch_event(&mut rig.host, &mut populate)?;
+
+    let mut handshake_data = Vec::new();
+    push_utf(&mut handshake_data, "1.0.0");
+    push_utf(&mut handshake_data, "coreprotect");
+    handshake_data.extend_from_slice(&1i32.to_be_bytes());
+    let mut handshake = PluginMessageEvent {
+        player,
+        channel: channel::HANDSHAKE_CHANNEL.to_owned(),
+        data: handshake_data,
+    };
+    dispatch_event(&mut rig.host, &mut handshake)?;
+
+    let mut wrong_version = PluginMessageEvent {
+        player,
+        channel: channel::HANDSHAKE_CHANNEL.to_owned(),
+        data: vec![0, 1, b'x', 0, 0, 0, 2],
+    };
+    dispatch_event(&mut rig.host, &mut wrong_version)?;
+
+    rig.flush();
+
+    let world_name = world.to_string();
+    let blocks = rig
+        .service
+        .blocks(&world_name, Filter::default(), Order::NewestFirst, 100, 0)
+        .expect("read block rows");
+    let block = |pos: BlockPos, action: Action| {
+        blocks
+            .iter()
+            .find(|row| row.pos == Position::new(pos.x, pos.y, pos.z) && row.action == action)
+    };
+    let grown = block(BlockPos::new(10, 64, 10), Action::BlockPlace).expect("fertilize row");
+    assert_eq!(grown.new_mat.as_deref(), Some("minecraft:wheat"));
+    assert_eq!(grown.user, "Steve");
+    let formed = block(BlockPos::new(11, 64, 10), Action::BlockPlace).expect("form row");
+    assert_eq!(formed.new_mat.as_deref(), Some("minecraft:cobblestone"));
+    assert_eq!(formed.user, "#liquid");
+
+    let containers = rig
+        .service
+        .containers(&world_name, Filter::default(), 100, 0)
+        .expect("read container rows");
+    let container = |pos: BlockPos, action: Action, amount: i64| {
+        containers.iter().any(|row| {
+            row.pos == Position::new(pos.x, pos.y, pos.z)
+                && row.action == action
+                && row.amount == amount
+                && row.material == "minecraft:iron_ingot"
+        })
+    };
+    assert!(container(hopper_pos, Action::ContainerRemove, -3));
+    assert!(container(chest_pos, Action::ContainerAdd, 3));
+    assert!(container(chest_pos, Action::ContainerRemove, -3));
+    assert!(container(hopper_pos, Action::ContainerAdd, 3));
+    assert!(containers.iter().any(|row| {
+        row.pos == Position::new(lectern_pos.x, lectern_pos.y, lectern_pos.z)
+            && row.action == Action::ContainerRemove
+            && row.material == "minecraft:writable_book"
+            && row.amount == -1
+    }));
+
+    let items = rig
+        .service
+        .items(&world_name, Filter::default(), Order::NewestFirst, 100, 0)
+        .expect("read item rows");
+    assert!(items.iter().any(|row| {
+        row.material == "minecraft:oak_log" && row.amount == -1 && row.user == "Steve"
+    }));
+    assert!(items.iter().any(|row| {
+        row.material == "minecraft:diamond_pickaxe" && row.amount == -1 && row.user == "Steve"
+    }));
+    assert!(items.iter().any(|row| {
+        row.material == "minecraft:arrow" && row.amount == 2 && row.user == "Steve"
+    }));
+
+    let populated = rig.service.populated_chunks();
+    let populated = populated.lock().expect("population lock");
+    assert!(populated.is_populated(&world, chunk));
+    assert!(populated.populated_at(&world, chunk).is_some());
+    drop(populated);
+
+    let channels = rig.service.plugin_channels();
+    assert!(
+        channels
+            .lock()
+            .map(|channels| channels.is_registered(player))
+            .unwrap_or(false),
+        "handshake did not register the client"
+    );
+    let sent = channel::send(
+        &mut rig.host,
+        &channels,
+        player,
+        &ChannelMessage::Info(InfoPayload {
+            time_ago: 1,
+            phrase: "a:login".to_owned(),
+            user: "Steve".to_owned(),
+            amount: 1,
+            x: 0,
+            y: 64,
+            z: 0,
+            world: "overworld".to_owned(),
+        }),
+    )?;
+    assert!(sent, "registered client received no payload");
+    assert!(
+        rig.host
+            .server()
+            .plugin_messages()
+            .iter()
+            .any(|(_, channel_name, _)| channel_name == channel::DATA_CHANNEL)
+    );
+
+    let mut quit = PlayerQuitEvent {
+        player,
+        quit_message: None,
+    };
+    dispatch_event(&mut rig.host, &mut quit)?;
+    assert!(
+        !channels
+            .lock()
+            .map(|channels| channels.is_registered(player))
+            .unwrap_or(true),
+        "quit left the channel registration behind"
     );
 
     rig.teardown()

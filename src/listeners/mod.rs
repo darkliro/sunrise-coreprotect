@@ -4,9 +4,11 @@
 //! silenced family costs one lock read rather than a formatted record.
 
 pub mod blocks;
+pub mod channel;
 pub mod containers;
 pub mod entities;
 pub mod player;
+pub mod world;
 
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -26,6 +28,8 @@ pub fn register_listeners(
     pipeline: Arc<LogPipeline>,
     inspector: Arc<Mutex<Inspector>>,
     config: Arc<RwLock<CoreProtectConfig>>,
+    channels: Arc<Mutex<channel::PluginChannels>>,
+    populated: Arc<Mutex<world::PopulatedChunks>>,
 ) -> SdkResult<()> {
     let open = Arc::new(Mutex::new(containers::OpenContainers::default()));
     blocks::register(ctx, Arc::clone(&pipeline), Arc::clone(&config));
@@ -37,7 +41,9 @@ pub fn register_listeners(
         Arc::clone(&open),
     );
     containers::register(ctx, Arc::clone(&pipeline), Arc::clone(&config), open);
-    entities::register(ctx, pipeline, config);
+    entities::register(ctx, Arc::clone(&pipeline), Arc::clone(&config));
+    channel::register(ctx, channels);
+    world::register(ctx, populated);
     Ok(())
 }
 

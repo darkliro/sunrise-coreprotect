@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, RwLock};
 
 use sunrise_plugin_sdk::events::inventory::{
-    CraftItemEvent, InventoryClickEvent, InventoryCloseEvent, InventoryOpenEvent,
+    CraftItemEvent, InventoryClickEvent, InventoryCloseEvent, InventoryMoveItemEvent,
+    InventoryOpenEvent,
 };
 use sunrise_plugin_sdk::events::player::PlayerArmorStandManipulateEvent;
 use sunrise_plugin_sdk::inventory::InventoryAction;
@@ -231,6 +232,96 @@ pub(crate) fn register(
                 }
             },
         );
+    }
+
+    {
+        let pipeline = Arc::clone(&pipeline);
+        let config = Arc::clone(&config);
+        ctx.subscribe_cancellable::<InventoryMoveItemEvent>(
+            EventPriority::Monitor,
+            true,
+            move |event, server| {
+                if !toggles(&config).hopper_transactions {
+                    return;
+                }
+                if !matches!(event.source_kind, InventoryKind::Hopper)
+                    || matches!(event.destination_kind, InventoryKind::Hopper)
+                {
+                    return;
+                }
+                log_hopper_move(
+                    server,
+                    &pipeline,
+                    "#hopper",
+                    &event.source_holder,
+                    &event.destination_holder,
+                    &event.item,
+                );
+            },
+        );
+    }
+
+    {
+        let pipeline = Arc::clone(&pipeline);
+        let config = Arc::clone(&config);
+        ctx.subscribe_cancellable::<InventoryMoveItemEvent>(
+            EventPriority::Monitor,
+            true,
+            move |event, server| {
+                if !toggles(&config).hopper_transactions {
+                    return;
+                }
+                if !matches!(event.destination_kind, InventoryKind::Hopper)
+                    || matches!(event.source_kind, InventoryKind::Hopper)
+                {
+                    return;
+                }
+                log_hopper_move(
+                    server,
+                    &pipeline,
+                    "#hopper",
+                    &event.source_holder,
+                    &event.destination_holder,
+                    &event.item,
+                );
+            },
+        );
+    }
+}
+
+/// Logs the two sides of a hopper move: the removal at the source block and the addition at the
+/// destination block. Entity and custom holders have no locateable position and are skipped.
+fn log_hopper_move(
+    server: &mut dyn ServerContext,
+    pipeline: &LogPipeline,
+    user: &str,
+    source: &Option<InventoryHolder>,
+    destination: &Option<InventoryHolder>,
+    item: &ItemStack,
+) {
+    if let Some(InventoryHolder::Block { world, pos }) = source {
+        let mut record = ContainerRecord::new(
+            user,
+            world.to_string(),
+            position(*pos),
+            Action::ContainerRemove,
+            item.material.to_string(),
+            -i64::from(item.amount),
+        );
+        record.item_nbt = item_nbt(item);
+        log(server, pipeline, LogEvent::Container(record));
+    }
+    if let Some(InventoryHolder::Block { world, pos }) = destination {
+        let mut record = ContainerRecord::new(
+            user,
+            world.to_string(),
+            position(*pos),
+            Action::ContainerAdd,
+            item.material.to_string(),
+            i64::from(item.amount),
+        );
+        record.item_nbt = item_nbt(item);
+        log(server, pipeline, LogEvent::Container(record));
     }
 }
 

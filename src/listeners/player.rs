@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use sunrise_plugin_sdk::events::player::{
     AsyncChatEvent, InteractAction, PlayerCommandPreprocessEvent, PlayerDeathEvent,
-    PlayerDropItemEvent, PlayerInteractEntityEvent, PlayerInteractEvent, PlayerJoinEvent,
-    PlayerQuitEvent,
+    PlayerDropItemEvent, PlayerInteractEntityEvent, PlayerInteractEvent, PlayerItemBreakEvent,
+    PlayerJoinEvent, PlayerPickupArrowEvent, PlayerQuitEvent, PlayerTakeLecternBookEvent,
 };
 use sunrise_plugin_sdk::prelude::*;
 
@@ -22,8 +22,8 @@ use crate::inspect::{
 use crate::pipeline::LogPipeline;
 use crate::store::{BlockRow, ContainerRow};
 use crate::types::{
-    Action, BlockRecord, EntityRecord, ItemRecord, LogEvent, MessageRecord, Position,
-    SessionRecord, unix_now,
+    Action, BlockRecord, ContainerRecord, EntityRecord, ItemRecord, LogEvent, MessageRecord,
+    Position, SessionRecord, unix_now,
 };
 
 const QUERY_WAIT: Duration = Duration::from_millis(100);
@@ -182,6 +182,80 @@ pub(crate) fn register(
                 let mut record = BlockRecord::new(user, world.to_string(), pos, Action::Click);
                 record.new_mat = Some(kind);
                 log(server, &pipeline, LogEvent::Block(record));
+            },
+        );
+    }
+
+    {
+        let pipeline = Arc::clone(&pipeline);
+        let config = Arc::clone(&config);
+        ctx.subscribe::<PlayerItemBreakEvent>(EventPriority::Monitor, move |event, server| {
+            if !toggles(&config).item_transactions {
+                return;
+            }
+            let user = player_name(server, event.player);
+            let (world, pos) = player_place(server, event.player);
+            let mut record = ItemRecord::new(
+                user,
+                world,
+                pos,
+                Action::ItemRemove,
+                event.item.material.to_string(),
+                -1,
+            );
+            record.item_nbt = item_nbt(&event.item);
+            log(server, &pipeline, LogEvent::Item(record));
+        });
+    }
+
+    {
+        let pipeline = Arc::clone(&pipeline);
+        let config = Arc::clone(&config);
+        ctx.subscribe_cancellable::<PlayerPickupArrowEvent>(
+            EventPriority::Monitor,
+            true,
+            move |event, server| {
+                let toggles = toggles(&config);
+                if !(toggles.item_transactions && toggles.item_pickups) {
+                    return;
+                }
+                let user = player_name(server, event.player);
+                let (world, pos) = player_place(server, event.player);
+                let mut record = ItemRecord::new(
+                    user,
+                    world,
+                    pos,
+                    Action::ItemAdd,
+                    event.item.material.to_string(),
+                    i64::from(event.item.amount),
+                );
+                record.item_nbt = item_nbt(&event.item);
+                log(server, &pipeline, LogEvent::Item(record));
+            },
+        );
+    }
+
+    {
+        let pipeline = Arc::clone(&pipeline);
+        let config = Arc::clone(&config);
+        ctx.subscribe_cancellable::<PlayerTakeLecternBookEvent>(
+            EventPriority::Monitor,
+            true,
+            move |event, server| {
+                if !toggles(&config).item_transactions {
+                    return;
+                }
+                let user = player_name(server, event.player);
+                let mut record = ContainerRecord::new(
+                    user,
+                    event.world.to_string(),
+                    position(event.pos),
+                    Action::ContainerRemove,
+                    event.book.material.to_string(),
+                    -i64::from(event.book.amount),
+                );
+                record.item_nbt = item_nbt(&event.book);
+                log(server, &pipeline, LogEvent::Container(record));
             },
         );
     }

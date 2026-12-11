@@ -134,6 +134,8 @@ pub struct CoreProtectService {
     blacklist: RwLock<Blacklist>,
     network_debug: AtomicBool,
     started: Timestamp,
+    plugin_channels: Arc<Mutex<crate::listeners::channel::PluginChannels>>,
+    populated_chunks: Arc<Mutex<crate::listeners::world::PopulatedChunks>>,
 }
 
 impl CoreProtectService {
@@ -177,6 +179,12 @@ impl CoreProtectService {
             blacklist: RwLock::new(Blacklist::default()),
             network_debug: AtomicBool::new(false),
             started: unix_now(),
+            plugin_channels: Arc::new(Mutex::new(
+                crate::listeners::channel::PluginChannels::default(),
+            )),
+            populated_chunks: Arc::new(Mutex::new(
+                crate::listeners::world::PopulatedChunks::default(),
+            )),
         }
     }
 
@@ -186,6 +194,16 @@ impl CoreProtectService {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    /// The client-mod handshake registry, shared with the channel listeners.
+    pub fn plugin_channels(&self) -> Arc<Mutex<crate::listeners::channel::PluginChannels>> {
+        Arc::clone(&self.plugin_channels)
+    }
+
+    /// The in-memory chunk-population map, shared with the world listeners.
+    pub fn populated_chunks(&self) -> Arc<Mutex<crate::listeners::world::PopulatedChunks>> {
+        Arc::clone(&self.populated_chunks)
     }
 
     pub fn database(&self) -> &Path {
@@ -951,7 +969,7 @@ pub struct CoreProtectPlugin {
 impl CoreProtectPlugin {
     pub fn new() -> Self {
         let mut meta = PluginMeta::new(PLUGIN_NAME, env!("CARGO_PKG_VERSION"))
-            .with_api_version(ApiVersion::new(3, 6));
+            .with_api_version(ApiVersion::new(3, 7));
         meta.soft_depends = vec!["sunrise-worldedit".to_owned()];
         Self {
             meta,
@@ -999,6 +1017,8 @@ impl Plugin for CoreProtectPlugin {
             service.pipeline(),
             service.inspector_handle(),
             service.config_handle(),
+            service.plugin_channels(),
+            service.populated_chunks(),
         )?;
         self.service = Some(service);
         Ok(())
@@ -1088,7 +1108,7 @@ pub fn command_handler(
     })
 }
 
-// `BlockEntityData` is part of the v3.6.0 seam the listeners persist; reference it so the import
+// `BlockEntityData` is part of the v3.6.0+ seam the listeners persist; reference it so the import
 // stays honest if future rollback paths need it.
 const _: Option<fn(&BlockEntityData, &mut sunrise_plugin_sdk::pdc::PersistentDataContainer)> =
     Some(BlockEntityData::encode_into);
@@ -1111,7 +1131,7 @@ mod tests {
         let plugin = CoreProtectPlugin::new();
         let meta = plugin.meta();
         assert_eq!(meta.name, PLUGIN_NAME);
-        assert_eq!(meta.api_version, Some(ApiVersion::new(3, 6)));
+        assert_eq!(meta.api_version, Some(ApiVersion::new(3, 7)));
         assert_eq!(meta.soft_depends, vec!["sunrise-worldedit".to_owned()]);
     }
 
