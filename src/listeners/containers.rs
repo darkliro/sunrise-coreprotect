@@ -10,7 +10,7 @@ use sunrise_plugin_sdk::events::player::PlayerArmorStandManipulateEvent;
 use sunrise_plugin_sdk::inventory::InventoryAction;
 use sunrise_plugin_sdk::prelude::*;
 
-use super::{entity_snapshot, log, player_name, player_place, position, toggles};
+use super::{entity_snapshot, item_nbt, log, player_name, player_place, position, toggles};
 use crate::config::CoreProtectConfig;
 use crate::pipeline::LogPipeline;
 use crate::types::{Action, ContainerRecord, LogEvent};
@@ -19,7 +19,7 @@ use crate::types::{Action, ContainerRecord, LogEvent};
 struct OpenContainer {
     world: WorldId,
     pos: BlockPos,
-    totals: BTreeMap<String, i64>,
+    totals: BTreeMap<String, SnapshotStack>,
 }
 
 #[derive(Default)]
@@ -144,7 +144,7 @@ pub(crate) fn register(
                 } else {
                     amount
                 };
-                let record = ContainerRecord::new(
+                let mut record = ContainerRecord::new(
                     user,
                     world.to_string(),
                     position(pos),
@@ -152,6 +152,7 @@ pub(crate) fn register(
                     item.material.to_string(),
                     amount,
                 );
+                record.item_nbt = item_nbt(item);
                 log(server, &pipeline, LogEvent::Container(record));
             },
         );
@@ -172,7 +173,7 @@ pub(crate) fn register(
                 };
                 let user = player_name(server, event.player);
                 let (world, pos) = player_place(server, event.player);
-                let record = ContainerRecord::new(
+                let mut record = ContainerRecord::new(
                     user,
                     world,
                     pos,
@@ -180,6 +181,7 @@ pub(crate) fn register(
                     result.material.to_string(),
                     -i64::from(result.amount),
                 );
+                record.item_nbt = item_nbt(result);
                 log(server, &pipeline, LogEvent::Container(record));
             },
         );
@@ -200,7 +202,7 @@ pub(crate) fn register(
                 };
                 let user = player_name(server, event.player);
                 if let Some(item) = event.player_item.as_ref().filter(|item| item.amount > 0) {
-                    let record = ContainerRecord::new(
+                    let mut record = ContainerRecord::new(
                         user.clone(),
                         world.to_string(),
                         pos,
@@ -208,6 +210,7 @@ pub(crate) fn register(
                         item.material.to_string(),
                         i64::from(item.amount),
                     );
+                    record.item_nbt = item_nbt(item);
                     log(server, &pipeline, LogEvent::Container(record));
                 }
                 if let Some(item) = event
@@ -215,7 +218,7 @@ pub(crate) fn register(
                     .as_ref()
                     .filter(|item| item.amount > 0)
                 {
-                    let record = ContainerRecord::new(
+                    let mut record = ContainerRecord::new(
                         user,
                         world.to_string(),
                         pos,
@@ -223,6 +226,7 @@ pub(crate) fn register(
                         item.material.to_string(),
                         -i64::from(item.amount),
                     );
+                    record.item_nbt = item_nbt(item);
                     log(server, &pipeline, LogEvent::Container(record));
                 }
             },
@@ -230,17 +234,29 @@ pub(crate) fn register(
     }
 }
 
+/// One material's running total and the item metadata of its most recent stack, so a diff can
+/// carry `item_nbt` when the snapshot is the side that still has the item.
+#[derive(Clone, Default)]
+struct SnapshotStack {
+    count: i64,
+    nbt: Option<String>,
+}
+
 fn snapshot(
     server: &mut dyn ServerContext,
     world: &WorldId,
     pos: BlockPos,
-) -> BTreeMap<String, i64> {
-    let mut totals = BTreeMap::new();
+) -> BTreeMap<String, SnapshotStack> {
+    let mut totals: BTreeMap<String, SnapshotStack> = BTreeMap::new();
     server.with_world(world, &mut |view| {
         view.with_container(pos, &mut |inventory| {
             for slot in 0..inventory.size() {
                 if let Ok(Some(item)) = inventory.get(slot) {
-                    *totals.entry(item.material.to_string()).or_insert(0) += i64::from(item.amount);
+                    let entry = totals.entry(item.material.to_string()).or_default();
+                    entry.count += i64::from(item.amount);
+                    if let Some(nbt) = item_nbt(item) {
+                        entry.nbt = Some(nbt);
+                    }
                 }
             }
         });
@@ -254,13 +270,13 @@ fn log_diff(
     user: &str,
     world: &WorldId,
     pos: BlockPos,
-    before: &BTreeMap<String, i64>,
-    after: &BTreeMap<String, i64>,
+    before: &BTreeMap<String, SnapshotStack>,
+    after: &BTreeMap<String, SnapshotStack>,
 ) {
     let materials: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
     for material in materials {
-        let previous = before.get(material).copied().unwrap_or(0);
-        let current = after.get(material).copied().unwrap_or(0);
+        let previous = before.get(material).map(|stack| stack.count).unwrap_or(0);
+        let current = after.get(material).map(|stack| stack.count).unwrap_or(0);
         let delta = current - previous;
         if delta == 0 {
             continue;
@@ -270,7 +286,8 @@ fn log_diff(
         } else {
             Action::ContainerRemove
         };
-        let record = ContainerRecord::new(
+        let side = if delta > 0 { after } else { before };
+        let mut record = ContainerRecord::new(
             user,
             world.to_string(),
             position(pos),
@@ -278,6 +295,7 @@ fn log_diff(
             material.clone(),
             delta,
         );
+        record.item_nbt = side.get(material).and_then(|stack| stack.nbt.clone());
         log(server, pipeline, LogEvent::Container(record));
     }
 }

@@ -10,6 +10,7 @@ pub mod player;
 
 use std::sync::{Arc, Mutex, RwLock};
 
+use sunrise_plugin_sdk::pdc::{PdcValue, PersistentDataContainer};
 use sunrise_plugin_sdk::prelude::*;
 
 use crate::blacklist::BlacklistEntry;
@@ -202,6 +203,98 @@ pub(crate) fn location_position(location: &Location) -> Position {
 
 pub(crate) fn block_material(state: &BlockState) -> String {
     state.material.to_string()
+}
+
+/// The item metadata snapshot `restoration_stack()` consumes: `{Damage:<n>,custom_data:{...}}`.
+///
+/// `restoration_stack()` reads `Damage:` and keeps the whole string under the
+/// `coreprotect:item_nbt` component, so the payload survives a rollback even though the SDK has no
+/// raw-SNBT constructor. `None` when the stack carries neither damage nor custom data.
+pub(crate) fn item_nbt(item: &ItemStack) -> Option<String> {
+    let damage = item.components.damage;
+    let custom = &item.components.custom_data;
+    if damage.is_none() && custom.is_empty() {
+        return None;
+    }
+    let mut out = String::from("{");
+    let mut first = true;
+    if let Some(damage) = damage {
+        out.push_str("Damage:");
+        out.push_str(&damage.to_string());
+        first = false;
+    }
+    if !custom.is_empty() {
+        if !first {
+            out.push(',');
+        }
+        out.push_str("custom_data:");
+        out.push_str(&container_text(custom));
+    }
+    out.push('}');
+    Some(out)
+}
+
+fn container_text(container: &PersistentDataContainer) -> String {
+    let mut out = String::from("{");
+    for (index, key) in container.keys().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str(&key.to_string());
+        out.push(':');
+        if let Some(value) = container.get(key) {
+            out.push_str(&value_text(value));
+        }
+    }
+    out.push('}');
+    out
+}
+
+fn value_text(value: &PdcValue) -> String {
+    match value {
+        PdcValue::Byte(value) => format!("{value}b"),
+        PdcValue::Short(value) => format!("{value}s"),
+        PdcValue::Int(value) => value.to_string(),
+        PdcValue::Long(value) => format!("{value}L"),
+        PdcValue::Float(value) => format!("{value}f"),
+        PdcValue::Double(value) => value.to_string(),
+        PdcValue::String(value) => {
+            let mut escaped = String::with_capacity(value.len() + 2);
+            escaped.push('"');
+            for character in value.chars() {
+                match character {
+                    '\\' => escaped.push_str("\\\\"),
+                    '"' => escaped.push_str("\\\""),
+                    other => escaped.push(other),
+                }
+            }
+            escaped.push('"');
+            escaped
+        }
+        PdcValue::ByteArray(values) => {
+            format!(
+                "[B;{}]",
+                join_values(values.iter().map(|value| value.to_string()))
+            )
+        }
+        PdcValue::IntArray(values) => {
+            format!(
+                "[I;{}]",
+                join_values(values.iter().map(|value| value.to_string()))
+            )
+        }
+        PdcValue::LongArray(values) => {
+            format!(
+                "[L;{}]",
+                join_values(values.iter().map(|value| format!("{value}L")))
+            )
+        }
+        PdcValue::Container(container) => container_text(container),
+    }
+}
+
+fn join_values(values: impl Iterator<Item = String>) -> String {
+    values.collect::<Vec<_>>().join(",")
 }
 
 /// Hex encoding for the opaque bytes an entity carries, so they fit the text `entity_nbt` column.

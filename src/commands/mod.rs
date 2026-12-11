@@ -302,7 +302,7 @@ fn lookup(
     if let Err(result) = grant(service, actor, server, &mut filter) {
         return result;
     }
-    if let Err(result) = apply_area(service, actor, &mut filter, rest, sink) {
+    if let Err(result) = apply_area(service, actor, &mut filter, rest, sink, false) {
         return result;
     }
     let world = actor_world(actor, server, &filter);
@@ -534,13 +534,16 @@ fn query_all<T>(
     }
 }
 
-/// Apply `default_radius` when the user omitted `r:` and refuse an explicit radius above the cap.
+/// Refuse an explicit radius above the cap, then apply `default_radius` when the command wants
+/// it. `/co lookup` passes `apply_default = false`: without `r:` CoreProtect 22.x searches every
+/// block instead of narrowing to the player's default reach.
 fn apply_area(
     service: &CoreProtectService,
     actor: &CommandActor,
     filter: &mut Filter,
     rest: &str,
     sink: &mut dyn MessageSink,
+    apply_default: bool,
 ) -> Result<(), CommandResult> {
     let config = service.config();
     let explicit = rest.split_whitespace().any(|token| {
@@ -564,6 +567,11 @@ fn apply_area(
                     .to_owned(),
             ));
         }
+        return Ok(());
+    }
+    if !apply_default {
+        // A bare `c:` centre does not bound lookup either; only an explicit `r:` does.
+        filter.radius = None;
         return Ok(());
     }
     if filter.global {
@@ -634,7 +642,7 @@ fn change(
     if let Err(result) = grant(service, actor, server, &mut filter) {
         return result;
     }
-    if let Err(result) = apply_area(service, actor, &mut filter, rest, sink) {
+    if let Err(result) = apply_area(service, actor, &mut filter, rest, sink, true) {
         return result;
     }
     let world = actor_world(actor, server, &filter);

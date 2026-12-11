@@ -13,8 +13,8 @@ use sunrise_plugin_sdk::events::misc::{HangingBreakCause, HangingBreakEvent, Han
 use sunrise_plugin_sdk::prelude::*;
 
 use super::{
-    block_at, block_material, entity_snapshot, hex, location_position, log, player_at, player_name,
-    position, toggles,
+    block_at, block_material, entity_snapshot, hex, item_nbt, location_position, log, player_at,
+    player_name, position, toggles,
 };
 use crate::config::CoreProtectConfig;
 use crate::pipeline::LogPipeline;
@@ -270,7 +270,7 @@ pub(crate) fn register(
                 let user = player_at(server, &world, pos)
                     .map(|player| player_name(server, player))
                     .unwrap_or_else(|| "#entity".to_owned());
-                let record = ItemRecord::new(
+                let mut record = ItemRecord::new(
                     user,
                     world.to_string(),
                     position(pos),
@@ -278,6 +278,7 @@ pub(crate) fn register(
                     event.item.material.to_string(),
                     i64::from(event.item.amount),
                 );
+                record.item_nbt = item_nbt(&event.item);
                 log(server, &pipeline, LogEvent::Item(record));
             },
         );

@@ -12,7 +12,8 @@ use sunrise_plugin_sdk::prelude::*;
 
 use super::containers::OpenContainers;
 use super::{
-    block_at, block_material, entity_snapshot, log, player_name, player_place, position, toggles,
+    block_at, block_material, entity_snapshot, item_nbt, log, player_name, player_place, position,
+    toggles,
 };
 use crate::config::CoreProtectConfig;
 use crate::inspect::{
@@ -154,7 +155,7 @@ pub(crate) fn register(
                 }
                 let user = player_name(server, event.player);
                 let (world, pos) = player_place(server, event.player);
-                let record = ItemRecord::new(
+                let mut record = ItemRecord::new(
                     user,
                     world,
                     pos,
@@ -162,6 +163,7 @@ pub(crate) fn register(
                     event.item.material.to_string(),
                     -i64::from(event.item.amount),
                 );
+                record.item_nbt = item_nbt(&event.item);
                 log(server, &pipeline, LogEvent::Item(record));
             },
         );

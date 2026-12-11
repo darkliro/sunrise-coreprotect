@@ -36,7 +36,7 @@ use sunrise_plugin_sdk::inventory::{
 use sunrise_plugin_sdk::item::{ItemStack, MaterialId};
 use sunrise_plugin_sdk::live_host::LiveServerHost;
 use sunrise_plugin_sdk::manager::{PluginManager, PluginState};
-use sunrise_plugin_sdk::pdc::NamespacedKey;
+use sunrise_plugin_sdk::pdc::{NamespacedKey, PdcValue};
 use sunrise_plugin_sdk::permission::{MapPermissionProvider, Tristate};
 use sunrise_plugin_sdk::player::MockPlayer;
 use sunrise_plugin_sdk::plugin::CommandResult;
@@ -225,6 +225,18 @@ impl Rig {
                 });
             });
         count
+    }
+
+    fn container_slot(&mut self, pos: BlockPos, slot: usize) -> Option<ItemStack> {
+        let mut item = None;
+        self.host
+            .server_mut()
+            .with_world(&self.world, &mut |world| {
+                world.with_container(pos, &mut |inventory| {
+                    item = inventory.get(slot).ok().flatten().cloned();
+                });
+            });
+        item
     }
 
     fn spawn_with_data(&mut self, kind: &str, pos: BlockPos, data: Vec<u8>) -> SdkResult<EntityId> {
@@ -503,6 +515,88 @@ fn live_container_clicks_and_open_close_roll_back() -> SdkResult<()> {
     );
     assert_eq!(rig.container_count(clicked, &diamond), 3);
     assert_eq!(rig.container_count(closed, &diamond), 3);
+
+    rig.teardown()
+}
+
+#[test]
+fn lookup_without_an_explicit_radius_is_global() -> SdkResult<()> {
+    let mut rig = Rig::new("lookup-global")?;
+    let far = BlockPos::new(500, 64, 500);
+    rig.set_block(far, stone_state());
+    let mut place = place_event(&rig.world, far, rig.player);
+    dispatch_event(&mut rig.host, &mut place)?;
+    rig.flush();
+
+    // CoreProtect 22.x: without `r:` the lookup is not narrowed to the player's default reach.
+    let messages = rig.run_ok("/co l u:Steve t:1h");
+    assert!(
+        messages.iter().any(|line| line.contains("(500, 64, 500)")),
+        "{messages:?}"
+    );
+
+    // An explicit `r:` still bounds the search around the player.
+    let messages = rig.run_ok("/co l u:Steve t:1h r:5");
+    assert!(
+        !messages.iter().any(|line| line.contains("(500, 64, 500)")),
+        "{messages:?}"
+    );
+
+    rig.teardown()
+}
+
+#[test]
+fn container_rollback_restores_item_nbt_and_damage() -> SdkResult<()> {
+    let pos = BlockPos::new(22, 64, 20);
+    let diamond = MaterialId::parse("minecraft:diamond")?;
+    let mut stack = ItemStack::new(diamond.clone(), 1)?.with_damage(7);
+    stack.components.custom_data.set(
+        NamespacedKey::new("test", "marker")?,
+        PdcValue::String("kept".to_owned()),
+    );
+    let mut inventory = Inventory::new(InventoryKind::Chest(3));
+    inventory.set(0, Some(stack))?;
+    let mut rig = Rig::with_containers("container-nbt", vec![(pos, inventory)])?;
+
+    // The open/close diff sees the item leave; the removed row must carry its metadata.
+    let mut open = InventoryOpenEvent {
+        player: rig.player,
+        inventory_id: InventoryId::new(7),
+        inventory_kind: InventoryKind::Chest(3),
+        holder: Some(InventoryHolder::Block {
+            world: rig.world.clone(),
+            pos,
+        }),
+        cancelled: false,
+    };
+    dispatch_event(&mut rig.host, &mut open)?;
+    rig.set_container(pos, Inventory::new(InventoryKind::Chest(3)));
+    let mut close = InventoryCloseEvent {
+        player: rig.player,
+        inventory_id: InventoryId::new(7),
+        inventory_kind: InventoryKind::Chest(3),
+        holder: Some(InventoryHolder::Block {
+            world: rig.world.clone(),
+            pos,
+        }),
+    };
+    dispatch_event(&mut rig.host, &mut close)?;
+    rig.flush();
+    assert_eq!(rig.container_count(pos, &diamond), 0);
+
+    rig.run_ok("/co rollback r:#global");
+    assert_eq!(rig.container_count(pos, &diamond), 1);
+
+    let restored = rig.container_slot(pos, 0).expect("restored stack");
+    assert_eq!(restored.components.damage, Some(7));
+    let key = NamespacedKey::new("coreprotect", "item_nbt")?;
+    let nbt = restored
+        .components
+        .custom_data
+        .get_string(&key)
+        .expect("item payload survives the rollback");
+    assert!(nbt.contains("Damage:7"), "{nbt}");
+    assert!(nbt.contains("test:marker"), "{nbt}");
 
     rig.teardown()
 }
