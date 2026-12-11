@@ -62,8 +62,8 @@ pub struct LoggingToggles {
     pub pistons: bool,
     /// Log items a dispenser drops or uses. When off, no `#dispenser` rows are written.
     pub dispensers: bool,
-    /// Log items moved by hoppers, including hopper minecarts. When off, no `#hopper` rows are
-    /// written.
+    /// Log items moved by hoppers between block inventories. Hopper minecarts and other entity
+    /// holders are not supported yet. When off, no `#hopper` rows are written.
     pub hopper_transactions: bool,
     /// Log container contents when a container closes. When off, the diff and its snapshot cost are
     /// skipped.

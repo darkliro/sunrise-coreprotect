@@ -244,9 +244,9 @@ pub(crate) fn register(
                 if !toggles(&config).hopper_transactions {
                     return;
                 }
-                if !matches!(event.source_kind, InventoryKind::Hopper)
-                    || matches!(event.destination_kind, InventoryKind::Hopper)
-                {
+                // A source hopper covers chest->hopper pulls and hopper->hopper moves. The push
+                // listener skips a hopper source so a hopper->hopper event is logged once here.
+                if !matches!(event.source_kind, InventoryKind::Hopper) {
                     return;
                 }
                 log_hopper_move(

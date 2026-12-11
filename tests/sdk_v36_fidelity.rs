@@ -1223,14 +1223,32 @@ fn listener_parity_55_families_log_their_rows() -> SdkResult<()> {
     let mut pull = InventoryMoveItemEvent {
         source_kind: InventoryKind::Chest(3),
         destination_kind: InventoryKind::Hopper,
-        item: moved,
+        item: moved.clone(),
         source_holder: chest_holder,
-        destination_holder: hopper_holder,
+        destination_holder: hopper_holder.clone(),
         source_slot: Some(2),
         destination_slot: Some(0),
         cancelled: false,
     };
     dispatch_event(&mut rig.host, &mut pull)?;
+
+    // A hopper->hopper move must be logged exactly once, not by both listeners.
+    let next_hopper_pos = BlockPos::new(21, 64, 10);
+    let next_hopper_holder = Some(InventoryHolder::Block {
+        world: world.clone(),
+        pos: next_hopper_pos,
+    });
+    let mut hopper_to_hopper = InventoryMoveItemEvent {
+        source_kind: InventoryKind::Hopper,
+        destination_kind: InventoryKind::Hopper,
+        item: moved,
+        source_holder: hopper_holder,
+        destination_holder: next_hopper_holder,
+        source_slot: Some(0),
+        destination_slot: Some(0),
+        cancelled: false,
+    };
+    dispatch_event(&mut rig.host, &mut hopper_to_hopper)?;
 
     let mut item_break = PlayerItemBreakEvent {
         player,
@@ -1313,6 +1331,27 @@ fn listener_parity_55_families_log_their_rows() -> SdkResult<()> {
     assert!(container(chest_pos, Action::ContainerAdd, 3));
     assert!(container(chest_pos, Action::ContainerRemove, -3));
     assert!(container(hopper_pos, Action::ContainerAdd, 3));
+    let at = |pos: BlockPos, action: Action, amount: i64| {
+        containers
+            .iter()
+            .filter(|row| {
+                row.pos == Position::new(pos.x, pos.y, pos.z)
+                    && row.action == action
+                    && row.amount == amount
+                    && row.material == "minecraft:iron_ingot"
+            })
+            .count()
+    };
+    assert_eq!(
+        at(hopper_pos, Action::ContainerRemove, -3),
+        2,
+        "the push and the hopper->hopper source remove should each be logged once"
+    );
+    assert_eq!(
+        at(next_hopper_pos, Action::ContainerAdd, 3),
+        1,
+        "a hopper->hopper move must not be double-logged"
+    );
     assert!(containers.iter().any(|row| {
         row.pos == Position::new(lectern_pos.x, lectern_pos.y, lectern_pos.z)
             && row.action == Action::ContainerRemove
