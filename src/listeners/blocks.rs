@@ -539,8 +539,7 @@ pub(crate) fn register(
             EventPriority::Monitor,
             true,
             move |event, server| {
-                let toggles = toggles(&config);
-                if !(toggles.item_transactions && toggles.item_drops) {
+                if !toggles(&config).item_transactions {
                     return;
                 }
                 let Some(player) = event.player else {

@@ -982,6 +982,15 @@ fn new_listener_toggles_silence_their_families() -> SdkResult<()> {
         cancelled: false,
     };
     dispatch_event(&mut rig.host, &mut drop)?;
+    // Campfires are gated by item-transactions, not item-drops.
+    let mut campfire = CampfireStartEvent {
+        pos: BlockPos::new(2, 64, 0),
+        world: world.clone(),
+        source: ItemStack::new(MaterialId::parse("minecraft:oak_log")?, 1)?,
+        player: Some(player),
+        cancelled: false,
+    };
+    dispatch_event(&mut rig.host, &mut campfire)?;
     rig.flush();
 
     let blocks = rig
@@ -993,7 +1002,16 @@ fn new_listener_toggles_silence_their_families() -> SdkResult<()> {
         .service
         .items(world.as_ref(), Filter::default(), Order::NewestFirst, 10, 0)
         .expect("read item rows");
-    assert!(items.is_empty(), "item-drop toggle did not silence the row");
+    assert!(
+        items.iter().all(|row| row.material != "minecraft:diamond"),
+        "item-drop toggle did not silence the row"
+    );
+    assert!(
+        items
+            .iter()
+            .any(|row| row.material == "minecraft:oak_log" && row.amount == -1),
+        "item-drops also silenced the campfire row"
+    );
 
     rig.teardown()
 }
