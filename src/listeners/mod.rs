@@ -42,7 +42,7 @@ pub fn register_listeners(
     );
     containers::register(ctx, Arc::clone(&pipeline), Arc::clone(&config), open);
     entities::register(ctx, Arc::clone(&pipeline), Arc::clone(&config));
-    channel::register(ctx, channels);
+    channel::register(ctx, channels, Arc::clone(&config));
     world::register(ctx, populated);
     Ok(())
 }

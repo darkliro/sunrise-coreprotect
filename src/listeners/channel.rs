@@ -7,10 +7,13 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use sunrise_plugin_sdk::events::player::{PlayerQuitEvent, PluginMessageEvent};
 use sunrise_plugin_sdk::prelude::*;
+
+use crate::config::{CoreProtectConfig, Node};
+use crate::permissions::player_allows;
 
 /// The channel a client mod uses to introduce itself.
 pub const HANDSHAKE_CHANNEL: &str = "coreprotect:handshake";
@@ -70,7 +73,11 @@ impl PluginChannels {
     }
 }
 
-pub(crate) fn register(ctx: &mut PluginContext<'_>, channels: Arc<Mutex<PluginChannels>>) {
+pub(crate) fn register(
+    ctx: &mut PluginContext<'_>,
+    channels: Arc<Mutex<PluginChannels>>,
+    config: Arc<RwLock<CoreProtectConfig>>,
+) {
     {
         let channels = Arc::clone(&channels);
         ctx.subscribe::<PluginMessageEvent>(EventPriority::Monitor, move |event, server| {
@@ -83,10 +90,22 @@ pub(crate) fn register(ctx: &mut PluginContext<'_>, channels: Arc<Mutex<PluginCh
             if protocol != PROTOCOL_VERSION {
                 return;
             }
-            if !server
+            let explicit = server
                 .permissions()
-                .has_permission(event.player, NETWORKING_NODE)
-            {
+                .has_permission(event.player, NETWORKING_NODE);
+            let mut op = false;
+            server.with_player(event.player, &mut |player| op = player.is_op());
+            let staff = u8::from(op) * 4;
+            let allowed = match config.read() {
+                Ok(config) => player_allows(&config.permissions, staff, explicit, Node::Networking),
+                Err(poisoned) => player_allows(
+                    &poisoned.into_inner().permissions,
+                    staff,
+                    explicit,
+                    Node::Networking,
+                ),
+            };
+            if !allowed {
                 return;
             }
             let registered = channels

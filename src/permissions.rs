@@ -102,18 +102,19 @@ fn slot(node: Node) -> usize {
         Node::Status => 8,
         Node::Consumer => 9,
         Node::Give => 10,
-        Node::Block => 11,
-        Node::Chat => 12,
-        Node::Command => 13,
-        Node::Sign => 14,
-        Node::Click => 15,
-        Node::Container => 16,
-        Node::Inventory => 17,
-        Node::Item => 18,
-        Node::Kill => 19,
-        Node::Spawn => 20,
-        Node::Session => 21,
-        Node::Username => 22,
+        Node::Networking => 11,
+        Node::Block => 12,
+        Node::Chat => 13,
+        Node::Command => 14,
+        Node::Sign => 15,
+        Node::Click => 16,
+        Node::Container => 17,
+        Node::Inventory => 18,
+        Node::Item => 19,
+        Node::Kill => 20,
+        Node::Spawn => 21,
+        Node::Session => 22,
+        Node::Username => 23,
     }
 }
 
@@ -144,6 +145,23 @@ fn resolve_node(table: &PermissionTable, node: Node, base: u8) -> u8 {
         (_, Some(PermissionLevel::Level(level))) => level,
         (_, Some(PermissionLevel::Nobody)) => NOBODY,
         (_, None) => base,
+    }
+}
+
+/// Whether a player at `staff` level may use `node`.
+///
+/// This is the command-layer rule shared with the plugin channel: an explicit host grant wins;
+/// otherwise the level table decides, and a non-operator reaches a node only when the table names
+/// it explicitly (so level-0 inheritance never silently grants an unset node).
+pub fn player_allows(table: &PermissionTable, staff: u8, explicit: bool, node: Node) -> bool {
+    if explicit {
+        return true;
+    }
+    let levels = Levels::resolve(table, Some(staff));
+    if staff >= 4 {
+        levels.allows(node)
+    } else {
+        table.level_for(node).is_some() && levels.allows(node)
     }
 }
 
@@ -369,6 +387,22 @@ mod tests {
         for (index, node) in Node::ALL.iter().enumerate() {
             assert_eq!(slot(*node), index, "{node:?} is in the wrong slot");
         }
+    }
+
+    #[test]
+    fn player_allows_uses_the_table_and_the_non_op_explicit_rule() {
+        let table = PermissionTable::default();
+        assert!(player_allows(&table, 4, true, Node::Networking));
+        assert!(player_allows(&table, 4, false, Node::Networking));
+        assert!(!player_allows(&table, 0, false, Node::Networking));
+
+        let table = PermissionTable {
+            networking: Some(PermissionLevel::Level(3)),
+            ..PermissionTable::default()
+        };
+        assert!(player_allows(&table, 3, false, Node::Networking));
+        assert!(!player_allows(&table, 2, false, Node::Networking));
+        assert!(player_allows(&table, 2, true, Node::Networking));
     }
 
     #[test]

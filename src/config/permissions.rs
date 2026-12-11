@@ -108,6 +108,8 @@ pub enum Node {
     /// `/co give`. Unlike every other node, an unset key means nobody: CoreProtect's
     /// `coreprotect.give` defaults to `false` even for an operator under `*`.
     Give,
+    /// The `coreprotect.networking` client-mod handshake, resolved like the command nodes.
+    Networking,
     /// Block rows: break, place, bucket, ignite, explosion, fire, piston, gravity and fluid.
     Block,
     /// Chat messages.
@@ -136,7 +138,7 @@ pub enum Node {
 
 impl Node {
     /// Every node with a config key, in table order.
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 24] = [
         Self::Help,
         Self::Inspect,
         Self::Lookup,
@@ -148,6 +150,7 @@ impl Node {
         Self::Status,
         Self::Consumer,
         Self::Give,
+        Self::Networking,
         Self::Block,
         Self::Chat,
         Self::Command,
@@ -176,6 +179,7 @@ impl Node {
             Self::Status => "status",
             Self::Consumer => "consumer",
             Self::Give => "give",
+            Self::Networking => "networking",
             Self::Block => "families.block",
             Self::Chat => "families.chat",
             Self::Command => "families.command",
@@ -254,6 +258,8 @@ pub struct PermissionTable {
     pub consumer: Option<PermissionLevel>,
     /// `/co give`.
     pub give: Option<PermissionLevel>,
+    /// The `coreprotect.networking` client-mod handshake.
+    pub networking: Option<PermissionLevel>,
     /// Per-family lookup levels.
     pub families: FamilyTable,
 }
@@ -273,6 +279,7 @@ impl PermissionTable {
             Node::Status => self.status,
             Node::Consumer => self.consumer,
             Node::Give => self.give,
+            Node::Networking => self.networking,
             Node::Block => self.families.block,
             Node::Chat => self.families.chat,
             Node::Command => self.families.command,

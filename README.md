@@ -102,14 +102,16 @@ Permission nodes checked by the command and lookup layers:
 
 - `coreprotect.help`, `coreprotect.inspect`, `coreprotect.lookup`, `coreprotect.near`
 - `coreprotect.rollback`, `coreprotect.restore`, `coreprotect.purge`, `coreprotect.reload`
-- `coreprotect.status`, `coreprotect.consumer`, `coreprotect.give`
+- `coreprotect.status`, `coreprotect.consumer`, `coreprotect.give`, `coreprotect.networking`
 - `coreprotect.families.{block,chat,command,sign,click,container,inventory,item,kill,spawn,session,username}`
 
 `/co` itself stays a gamemaster command, and `/co undo` requires both `rollback` and `restore`.
 When a host does not implement the nodes, `[coreprotect.permissions]` supplies a minimum op level
 per node and lookup family (`2`–`5`, or `"nobody"`); a family with no key inherits the resolved
 `lookup` level, and `give` means nobody when unset, matching CoreProtect. A non-operator only
-reaches a node the table names explicitly.
+reaches a node the table names explicitly. `coreprotect.networking`, which gates the
+`coreprotect:handshake` client-mod channel, goes through the same table and fallback: set
+`networking = <level>` (or `"nobody"`) to control it without a host permission node.
 
 ## Configuration
 
