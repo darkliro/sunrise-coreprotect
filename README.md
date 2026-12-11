@@ -22,11 +22,14 @@ engine is testable without a running server.
 - **15 `/co` commands** plus `network-debug` — inspect, lookup, rollback, restore, undo, preview
   apply/cancel, purge, near, status, reload, consumer control, teleport, page and help, with the
   CoreProtect aliases (`i`, `l`, `rb`, `rs`, `pg`, `tp`).
-- **55/55 listener families** — blocks, fluids, fire, explosions, pistons, containers, hoppers,
-  signs, chat, commands, sessions, usernames, kills, spawns, drops, pickups, crafting, food,
-  hanging entities, bone-meal growth, block formation, campfires, item breakage, arrow pickups,
-  lectern books, chunk population and the `coreprotect:handshake`/`data` client channel. Every
-  family is mapped in [`PARITY_LEDGER.toml`](PARITY_LEDGER.toml).
+- **55/55 listener families wired in the plugin** — blocks, fluids, fire, explosions, pistons,
+  containers, hoppers, signs, chat, commands, sessions, usernames, kills, spawns, drops,
+  pickups, crafting, food, hanging entities, bone-meal growth, block formation, campfires, item
+  breakage, arrow pickups, lectern books, chunk population and the `coreprotect:handshake`/`data`
+  client channel. Every family is wired and tested with synthetic events, but **engine emission
+  is not yet implemented**: only `BlockBreakEvent` and `PlayerJoinEvent` are emitted by any host
+  today. [`PARITY_LEDGER.toml`](PARITY_LEDGER.toml) tracks `status = "wired_plugin"` and a
+  per-family `engine_emission` (2 emitted, 53 pending).
 - **Pseudo-users** — `#tnt`, `#creeper`, `#lava`, `#water` and the other environment actors are
   logged and filterable as users.
 - **Granular permissions** — real `coreprotect.*` permission nodes plus a `[coreprotect.permissions]`
@@ -41,7 +44,7 @@ engine is testable without a running server.
 
 ## sunrise-plugin-sdk integration
 
-Built against [`sunrise-plugin-sdk`](https://github.com/darkliro/sunrise-plugin-sdk) v3.6.0.
+Built against [`sunrise-plugin-sdk`](https://github.com/darkliro/sunrise-plugin-sdk) v3.7.0.
 
 | Item | Value |
 |---|---|
