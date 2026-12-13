@@ -53,6 +53,44 @@ use sunrise_plugin_sdk::world::{BlockState, MockWorld};
 use sunrise_coreprotect::listeners::channel::{self, ChannelMessage, InfoPayload};
 use sunrise_coreprotect::types::{Action, BlockRecord, LogEvent, Position};
 
+struct ParityLevel(WorldId);
+
+impl LevelContext for ParityLevel {
+    fn world_id(&self) -> &WorldId {
+        &self.0
+    }
+    fn block(&self, _pos: BlockPos) -> Option<BlockState> {
+        None
+    }
+    fn is_chunk_loaded(&self, _pos: BlockPos) -> bool {
+        false
+    }
+    fn highest_block_y(&self, _x: i32, _z: i32) -> i32 {
+        64
+    }
+    fn time(&self) -> i64 {
+        0
+    }
+    fn full_time(&self) -> i64 {
+        0
+    }
+    fn weather(&self) -> WeatherState {
+        WeatherState::Clear { duration_ticks: 0 }
+    }
+    fn difficulty(&self) -> Difficulty {
+        Difficulty::Normal
+    }
+    fn game_rule(&self, _rule: &str) -> Option<GameRuleValue> {
+        None
+    }
+    fn world_border(&self) -> Option<WorldBorder> {
+        None
+    }
+    fn biome(&self, _pos: BlockPos) -> Option<&str> {
+        None
+    }
+}
+
 struct TempDir {
     path: PathBuf,
 }
@@ -1203,7 +1241,8 @@ fn listener_parity_55_families_log_their_rows() -> SdkResult<()> {
         new_state: BlockState::new(MaterialId::parse("minecraft:cobblestone")?),
         cancelled: false,
     };
-    dispatch_event(&mut rig.host, &mut form)?;
+    let mut level = ParityLevel(world.clone());
+    dispatch_level_event(rig.host.event_bus(), &mut level, &mut form)?;
 
     let mut campfire = CampfireStartEvent {
         pos: BlockPos::new(12, 64, 10),

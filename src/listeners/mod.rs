@@ -28,7 +28,7 @@ pub fn register_listeners(
     let pipeline = service.pipeline();
     let config = service.config_handle();
     let open = Arc::new(Mutex::new(containers::OpenContainers::default()));
-    blocks::register(ctx, Arc::clone(&pipeline), Arc::clone(&config));
+    blocks::register(ctx, Arc::clone(&service));
     player::register(
         ctx,
         Arc::clone(&pipeline),
