@@ -1,4 +1,4 @@
-//! `sunrise-plugin-sdk` v3.7.0 host binding for the CoreProtect engine.
+//! `sunrise-plugin-sdk` v3.8.0 host binding for the CoreProtect engine.
 //!
 //! [`CoreProtectPlugin`] owns the one [`LogPipeline`] a server runs and registers the `/co`
 //! command tree; [`CoreProtectService`] is the shared handle listeners and commands use. All
@@ -142,6 +142,55 @@ pub struct CoreProtectService {
     populated_chunks: Arc<Mutex<crate::listeners::world::PopulatedChunks>>,
 }
 
+/// The blacklist lookup one event resolves to, shared by the server-bus and direct funnels.
+fn blacklist_entry(event: &LogEvent) -> BlacklistEntry<'_> {
+    let (action, id, user, command) = match event {
+        LogEvent::Block(record) => (
+            record.action,
+            record
+                .new_mat
+                .as_deref()
+                .or(record.old_mat.as_deref())
+                .unwrap_or(""),
+            record.user.as_str(),
+            None,
+        ),
+        LogEvent::Container(record) => (
+            record.action,
+            record.material.as_str(),
+            record.user.as_str(),
+            None,
+        ),
+        LogEvent::Entity(record) => (
+            record.action,
+            record.entity_type.as_str(),
+            record.user.as_str(),
+            None,
+        ),
+        LogEvent::Message(record) => (
+            record.action,
+            "",
+            record.user.as_str(),
+            (record.action == Action::Command).then_some(record.message.as_str()),
+        ),
+        LogEvent::Item(record) => (
+            record.action,
+            record.material.as_str(),
+            record.user.as_str(),
+            None,
+        ),
+        LogEvent::Session(record) => (record.action, "", record.user.as_str(), None),
+        LogEvent::Username(record) => (Action::Username, "", record.new_name.as_str(), None),
+    };
+    BlacklistEntry {
+        action,
+        id,
+        user,
+        command,
+        renamed: false,
+    }
+}
+
 impl CoreProtectService {
     /// Open `<data_dir>/coreprotect.db` in WAL mode and start its worker.
     pub fn open(data_dir: impl AsRef<Path>, config: CoreProtectConfig) -> Result<Self, String> {
@@ -255,6 +304,19 @@ impl CoreProtectService {
     /// Push one event into the logger's bounded queue.
     pub fn log(&self, event: LogEvent) -> PushOutcome {
         self.pipeline.log(event)
+    }
+
+    /// Push one event unless the blacklist silences it, for listeners without a `ServerContext`.
+    pub fn log_service(&self, event: LogEvent) {
+        if self.drops_event(&event) {
+            return;
+        }
+        self.log(event);
+    }
+
+    /// Whether one event's actor, material or command is on the loaded blacklist.
+    pub(crate) fn drops_event(&self, event: &LogEvent) -> bool {
+        self.is_blacklisted(&blacklist_entry(event))
     }
 
     pub fn is_blacklisted(&self, entry: &BlacklistEntry<'_>) -> bool {
@@ -1083,7 +1145,7 @@ pub struct CoreProtectPlugin {
 impl CoreProtectPlugin {
     pub fn new() -> Self {
         let mut meta = PluginMeta::new(PLUGIN_NAME, env!("CARGO_PKG_VERSION"))
-            .with_api_version(ApiVersion::new(3, 7));
+            .with_api_version(ApiVersion::new(3, 8));
         meta.soft_depends = vec!["sunrise-worldedit".to_owned()];
         Self {
             meta,
@@ -1126,14 +1188,7 @@ impl Plugin for CoreProtectPlugin {
             .unwrap_or_else(PoisonError::into_inner) = blacklist;
         ctx.register_service(Arc::clone(&service))?;
         crate::commands::register(ctx, Arc::clone(&service))?;
-        crate::listeners::register_listeners(
-            ctx,
-            service.pipeline(),
-            service.inspector_handle(),
-            service.config_handle(),
-            service.plugin_channels(),
-            service.populated_chunks(),
-        )?;
+        crate::listeners::register_listeners(ctx, Arc::clone(&service))?;
         self.service = Some(service);
         Ok(())
     }
@@ -1241,11 +1296,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_plugin_declares_the_v36_api_and_worldedit_soft_dependency() {
+    fn the_plugin_declares_the_v38_api_and_worldedit_soft_dependency() {
         let plugin = CoreProtectPlugin::new();
         let meta = plugin.meta();
         assert_eq!(meta.name, PLUGIN_NAME);
-        assert_eq!(meta.api_version, Some(ApiVersion::new(3, 7)));
+        assert_eq!(meta.api_version, Some(ApiVersion::new(3, 8)));
         assert_eq!(meta.soft_depends, vec!["sunrise-worldedit".to_owned()]);
     }
 
@@ -1265,6 +1320,37 @@ mod tests {
         assert_eq!(parse_nbt_damage("{CustomName:'a,Damage:2'}"), None);
         assert_eq!(parse_nbt_damage("{}"), None);
         assert_eq!(parse_nbt_damage("Damaged:4"), None);
+    }
+
+    #[test]
+    fn the_direct_funnel_applies_the_blacklist() {
+        let service = match CoreProtectService::open_in_memory(CoreProtectConfig::default()) {
+            Ok(service) => service,
+            Err(error) => panic!("in-memory engine: {error}"),
+        };
+        *service
+            .blacklist
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Blacklist::parse("Tsuki\n").0;
+        let record = crate::types::MessageRecord::new(
+            "Tsuki",
+            "minecraft:overworld",
+            Position::new(0, 64, 0),
+            Action::Chat,
+            "hi",
+        );
+        service.log_service(LogEvent::Message(record));
+        assert_eq!(service.stats().pushed, 0);
+
+        let record = crate::types::MessageRecord::new(
+            "Alice",
+            "minecraft:overworld",
+            Position::new(0, 64, 0),
+            Action::Chat,
+            "hi",
+        );
+        service.log_service(LogEvent::Message(record));
+        assert_eq!(service.stats().pushed, 1);
     }
 
     #[test]
