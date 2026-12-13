@@ -1333,7 +1333,7 @@ fn listener_parity_55_families_log_their_rows() -> SdkResult<()> {
 
     let chunk = ChunkPos::new(3, -4);
     let mut populate = ChunkPopulateEvent::new(world.clone(), chunk);
-    dispatch_event(&mut rig.host, &mut populate)?;
+    dispatch_level_event(rig.host.event_bus(), &mut level, &mut populate)?;
 
     let mut handshake_data = Vec::new();
     push_utf(&mut handshake_data, "1.0.0");

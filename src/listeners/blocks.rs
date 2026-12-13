@@ -522,19 +522,20 @@ fn on_block_from_to(
     if !flow_permitted(toggles, &material) {
         return;
     }
-    let world = level.world_id().to_string();
-    let user = fluid_user(&material);
-    let mut from = BlockRecord::new(
-        user,
-        world.clone(),
-        position(event.from),
+    let old = level.block(event.to).map(|state| block_material(&state));
+    // A water/lava meeting converts through `on_block_form`, which logs the one true row.
+    let meets_other_fluid = old
+        .as_deref()
+        .is_some_and(|old| old != material && (old.contains("water") || old.contains("lava")));
+    if meets_other_fluid {
+        return;
+    }
+    let mut to = BlockRecord::new(
+        fluid_user(&material),
+        level.world_id().to_string(),
+        position(event.to),
         Action::BlockFluidFlow,
     );
-    from.old_mat = Some(material.clone());
-    service.log_service(LogEvent::Block(from));
-
-    let old = level.block(event.to).map(|state| block_material(&state));
-    let mut to = BlockRecord::new(user, world, position(event.to), Action::BlockFluidFlow);
     to.old_mat = old;
     to.new_mat = Some(material);
     service.log_service(LogEvent::Block(to));
@@ -570,8 +571,11 @@ fn on_block_form(
     }
     let old = block_material(&event.old_state);
     let new = block_material(&event.new_state);
+    let fluid_contact =
+        (old.ends_with(":water") || old.ends_with(":lava")) && new.ends_with(":stone");
     let formed = new.ends_with(":obsidian")
         || new.ends_with(":cobblestone")
+        || fluid_contact
         || (old.ends_with("_concrete_powder") && new.ends_with("_concrete"));
     if !formed {
         return;
@@ -945,9 +949,11 @@ mod tests {
     }
 
     #[test]
-    fn fluid_flow_logs_both_ends_through_the_level() {
+    fn fluid_flow_logs_the_destination_once_through_the_level() {
         let service = service();
-        let level = TestLevel::new().with((10, 64, 10), "air");
+        let level = TestLevel::new()
+            .with((9, 64, 9), "water")
+            .with((10, 64, 10), "air");
 
         on_block_from_to(
             &BlockFromToEvent {
@@ -964,19 +970,62 @@ mod tests {
         );
 
         let rows = rows(&service);
-        assert_eq!(rows.len(), 2);
-
-        let from = row_at(&rows, (9, 64, 9));
-        assert_eq!(from.user, "#water");
-        assert_eq!(from.action, Action::BlockFluidFlow);
-        assert_eq!(from.old_mat.as_deref(), Some("minecraft:water"));
-        assert_eq!(from.new_mat, None);
+        assert_eq!(
+            rows.len(),
+            1,
+            "the source keeps its state; only the arrival is a row"
+        );
 
         let to = row_at(&rows, (10, 64, 10));
         assert_eq!(to.user, "#water");
         assert_eq!(to.action, Action::BlockFluidFlow);
         assert_eq!(to.old_mat.as_deref(), Some("minecraft:air"));
         assert_eq!(to.new_mat.as_deref(), Some("minecraft:water"));
+    }
+
+    #[test]
+    fn lava_meeting_water_logs_one_form_row() {
+        let service = service();
+        let level = TestLevel::new().with((20, 64, 20), "water");
+
+        on_block_from_to(
+            &BlockFromToEvent {
+                from: BlockPos::new(20, 65, 20),
+                to: BlockPos::new(20, 64, 20),
+                world: level.world_id().clone(),
+                block: state("lava"),
+                face: BlockFace::Down,
+                cancelled: false,
+            },
+            &level,
+            &LoggingToggles::default(),
+            &service,
+        );
+        on_block_form(
+            &BlockFormEvent {
+                pos: BlockPos::new(20, 64, 20),
+                world: level.world_id().clone(),
+                old_state: state("water"),
+                new_state: state("stone"),
+                cancelled: false,
+            },
+            &level,
+            &LoggingToggles::default(),
+            &service,
+        );
+
+        let rows = rows(&service);
+        assert_eq!(
+            rows.len(),
+            1,
+            "a conversion is one row, not flow(from) + flow(to) + form"
+        );
+
+        let stone = row_at(&rows, (20, 64, 20));
+        assert_eq!(stone.user, "#liquid");
+        assert_eq!(stone.action, Action::BlockPlace);
+        assert_eq!(stone.old_mat.as_deref(), Some("minecraft:water"));
+        assert_eq!(stone.new_mat.as_deref(), Some("minecraft:stone"));
     }
 
     #[test]

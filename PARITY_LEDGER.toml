@@ -61,7 +61,7 @@ listener_families = [
   { upstream = "BlockExplodeListener", status = "wired_plugin", engine_emission = "emitted" },
   { upstream = "BlockFadeListener", status = "wired_plugin", engine_emission = "emitted" },
   { upstream = "BlockFertilizeListener", status = "wired_plugin", engine_emission = "emitted", note = "BlockFertilizeEvent (SDK v3.7.0) logs every grown block as block-place with the player or #bonemeal" },
-  { upstream = "BlockFormListener", status = "wired_plugin", engine_emission = "emitted", note = "BlockFormEvent (SDK v3.7.0) logs obsidian/cobblestone/concrete formation under liquid-tracking as #liquid" },
+  { upstream = "BlockFormListener", status = "wired_plugin", engine_emission = "emitted", note = "BlockFormEvent (SDK v3.7.0) logs obsidian/cobblestone/concrete and the lava/water stone reaction under liquid-tracking as #liquid" },
   { upstream = "BlockFromToListener", status = "wired_plugin", engine_emission = "emitted" },
   { upstream = "BlockIgniteListener", status = "wired_plugin", engine_emission = "emitted" },
   { upstream = "BlockPistonListener", status = "wired_plugin", engine_emission = "emitted", note = "BlockPistonExtendEvent is emitted per moved block; BlockPistonRetractEvent carries blocks only for sticky pistons, so a non-sticky retract emits an empty block list" },

@@ -61,9 +61,14 @@ impl PopulatedChunks {
 }
 
 pub(crate) fn register(ctx: &mut PluginContext<'_>, populated: Arc<Mutex<PopulatedChunks>>) {
-    ctx.subscribe::<ChunkPopulateEvent>(EventPriority::Monitor, move |event, _server| {
+    // The engine announces population on the level bus only (postprocess), never on the server one.
+    ctx.subscribe_level::<ChunkPopulateEvent>(EventPriority::Monitor, move |event, level| {
         if let Ok(mut populated) = populated.lock() {
-            populated.record(event.world.clone(), event.chunk, crate::types::unix_now());
+            populated.record(
+                level.world_id().clone(),
+                event.chunk,
+                crate::types::unix_now(),
+            );
         }
     });
 }
