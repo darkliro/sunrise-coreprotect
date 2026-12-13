@@ -83,12 +83,12 @@ listener_families = [
   { upstream = "HangingBreakListener", status = "wired_plugin", engine_emission = "emitted", note = "HangingBreakEvent, natural-break toggle" },
   { upstream = "HangingPlaceListener", status = "wired_plugin", engine_emission = "emitted", note = "HangingPlaceEvent, block-place toggle" },
   { upstream = "ArmorStandManipulateListener", status = "wired_plugin", engine_emission = "emitted", note = "PlayerArmorStandManipulateEvent" },
-  { upstream = "CraftItemListener", status = "wired_plugin", engine_emission = "pending", note = "CraftItemEvent is not emitted by any host yet; the L7 emission lane is in flight" },
+  { upstream = "CraftItemListener", status = "wired_plugin", engine_emission = "emitted", note = "CraftItemEvent is emitted for menu, crafting-table and shift-click takes; mod crafting menus take through the hub click path" },
   { upstream = "FoodLevelChangeListener", status = "wired_plugin", engine_emission = "emitted", note = "FoodLevelChangeEvent, item-transactions toggle" },
   { upstream = "HopperPullListener", status = "wired_plugin", engine_emission = "emitted", note = "InventoryMoveItemEvent now carries both holders and slots (SDK v3.7.0); pulls log the source remove and hopper add, and a hopper->hopper move is logged here once" },
   { upstream = "HopperPushListener", status = "wired_plugin", engine_emission = "emitted", note = "InventoryMoveItemEvent now carries both holders and slots (SDK v3.7.0); pushes log the hopper remove and destination add, skipping a hopper source so the pull listener owns hopper->hopper" },
   { upstream = "InventoryChangeListener", status = "wired_plugin", engine_emission = "emitted", note = "InventoryMoveItemEvent is emitted for hopper moves; its InventoryClick/InventoryDrag container-diff path has no engine event yet, so that part stays partial" },
-  { upstream = "InventoryClickListener", status = "wired_plugin", engine_emission = "pending", note = "InventoryClickEvent is not emitted yet; the L6 lane lands only on the hub route, so this stays partial" },
+  { upstream = "InventoryClickListener", status = "wired_plugin", engine_emission = "pending", note = "InventoryClickEvent is emitted on the hub default route only; merchant/crafting/station/machine/owned menus fire nothing yet, so this row stays partial" },
   { upstream = "PlayerBucketEmptyListener", status = "wired_plugin", engine_emission = "emitted", note = "PlayerBucketEmptyEvent, buckets toggle" },
   { upstream = "PlayerBucketFillListener", status = "wired_plugin", engine_emission = "emitted", note = "PlayerBucketFillEvent, buckets toggle" },
   { upstream = "PlayerChatListener", status = "wired_plugin", engine_emission = "emitted", note = "shared with PaperChatListener: both consume AsyncChatEvent" },
@@ -197,7 +197,7 @@ commands_core = 0
 commands_primitive = 0
 listener_families = 55
 listener_families_wired_plugin = 55
-listener_families_engine_emitted = 53
+listener_families_engine_emitted = 54
 listener_families_core = 0
 config_keys = 59
 config_keys_core = 36

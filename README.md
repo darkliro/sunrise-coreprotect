@@ -27,11 +27,11 @@ engine is testable without a running server.
   pickups, crafting, food, hanging entities, bone-meal growth, block formation, campfires, item
   breakage, arrow pickups, lectern books, chunk population and the `coreprotect:handshake`/`data`
   client channel. The plugin makes 52 subscriptions over 50 distinct SDK events; the engine emits
-  48 of those event types, so 53 of the 55 family rows receive a real host event today.
+  48 of those event types, so 54 of the 55 family rows receive a real host event today.
   [`PARITY_LEDGER.toml`](PARITY_LEDGER.toml) tracks `status = "wired_plugin"` and a
-  per-family `engine_emission` (53 emitted, 2 pending). `CraftItemEvent` is pending because its
-  emission lane is in flight, and `InventoryClickEvent` is only partially emitted on the hub
-  route, so `CraftItemListener` and `InventoryClickListener` stay pending. Families that share an
+  per-family `engine_emission` (54 emitted, 1 pending). `CraftItemEvent` is emitted for menu,
+  crafting-table and shift-click takes; `InventoryClickEvent` is only partially emitted on the hub
+  default route, so `InventoryClickListener` stays pending. Families that share an
   event are emitted through it: `EntityBlockFormListener` and `EntityInteractListener` both use
   `EntityChangeBlockEvent`, `BlockPreDispenseListener` uses `BlockDispenseEvent`, and
   `PlayerChatListener`/`PaperChatListener` both use `AsyncChatEvent`. The row set records
