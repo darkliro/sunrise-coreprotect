@@ -1170,7 +1170,7 @@ impl Plugin for CoreProtectPlugin {
     }
 
     fn on_enable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
-        let config = load_config(ctx.config());
+        let config = load_config(&ctx.config());
         config
             .check()
             .map_err(|error| SdkError::ConfigError(error.to_owned()))?;
