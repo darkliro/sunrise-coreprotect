@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use sunrise_plugin_sdk::actor::{CommandActor, MessageSink};
+use sunrise_plugin_sdk::config::ScopedConfigStore;
 use sunrise_plugin_sdk::error::SdkResult;
 use sunrise_plugin_sdk::manager::PluginContext;
 use sunrise_plugin_sdk::plugin::CommandResult;
@@ -20,8 +21,8 @@ use crate::permissions::{Family, Levels, apply_grants};
 use crate::query::{Filter, Flags, Order, RadiusFilter, parse_query};
 use crate::rollback::Direction;
 use crate::sdk_plugin::{
-    CoreProtectPlugin, CoreProtectService, PendingRollback, actor_world, command_handler,
-    command_spec, reload_config,
+    CoreProtectPlugin, CoreProtectService, PLUGIN_NAME, PendingRollback, actor_world,
+    command_handler, command_spec, reload_config,
 };
 use crate::store::{BlockRow, ContainerRow, EntityRow, ItemRow, MessageRow};
 use crate::types::{Action, Position, Timestamp, unix_now};
@@ -122,14 +123,7 @@ pub fn dispatch(
             &rest_line,
             Direction::Rollback,
         ),
-        "restore" => change(
-            service,
-            actor,
-            server,
-            sink,
-            &rest_line,
-            Direction::Restore,
-        ),
+        "restore" => change(service, actor, server, sink, &rest_line, Direction::Restore),
         "undo" => undo(service, actor, server, sink),
         "apply" => apply(service, actor, server, sink),
         "cancel" => cancel(service, actor, server, sink),
@@ -1042,7 +1036,9 @@ fn reload(
     if let Err(result) = require(service, actor, server, Node::Reload) {
         return result;
     }
-    match reload_config(server.config(), service) {
+    // Read through the same namespace `on_enable` wrote to: scoped, not the host-shared store.
+    let scoped = ScopedConfigStore::new(server.config(), PLUGIN_NAME);
+    match reload_config(&scoped, service) {
         Ok(config) => {
             reply(
                 sink,
@@ -1380,7 +1376,13 @@ mod tests {
 
         let actor = CommandActor::console();
         let mut sink = VecMessageSink::new();
-        let result = dispatch(&service, &actor, &["rollback".to_owned()], &mut host, &mut sink);
+        let result = dispatch(
+            &service,
+            &actor,
+            &["rollback".to_owned()],
+            &mut host,
+            &mut sink,
+        );
         assert!(result.is_ok(), "{:?}", sink.0);
 
         let mut found = None;

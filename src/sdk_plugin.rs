@@ -1384,6 +1384,27 @@ mod tests {
     }
 
     #[test]
+    fn enable_and_reload_read_the_same_plugin_scoped_config() {
+        use sunrise_plugin_sdk::config::{MemoryConfigStore, ScopedConfigStore};
+
+        let host = MemoryConfigStore::new();
+        // What `on_enable` and `/co reload` both do: one scoped view over the host store.
+        let scoped = ScopedConfigStore::new(&host, PLUGIN_NAME);
+        assert!(
+            scoped
+                .save_raw(CONFIG_PATH, "[coreprotect]\nmax_radius = 11\n")
+                .is_ok()
+        );
+
+        assert_eq!(
+            load_config(&ScopedConfigStore::new(&host, PLUGIN_NAME)).max_radius,
+            11
+        );
+        // The host root is untouched: the two paths cannot disagree about which file they mean.
+        assert_eq!(host.load_raw(CONFIG_PATH).ok().flatten(), None);
+    }
+
+    #[test]
     fn shutdown_clears_inspector_and_previews() {
         let service = match CoreProtectService::open_in_memory(CoreProtectConfig::default()) {
             Ok(service) => service,
