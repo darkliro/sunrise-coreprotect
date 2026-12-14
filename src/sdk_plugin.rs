@@ -1,4 +1,4 @@
-//! `sunrise-plugin-sdk` v3.8.0 host binding for the CoreProtect engine.
+//! `sunrise-plugin-sdk` host binding for the CoreProtect engine.
 //!
 //! [`CoreProtectPlugin`] owns the one [`LogPipeline`] a server runs and registers the `/co`
 //! command tree; [`CoreProtectService`] is the shared handle listeners and commands use. All

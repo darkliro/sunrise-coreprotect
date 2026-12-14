@@ -1,4 +1,4 @@
-//! End-to-end fidelity proof for `sunrise-coreprotect` on SDK v3.7.0.
+//! End-to-end fidelity proof for `sunrise-coreprotect` on `sunrise-plugin-sdk`.
 //!
 //! Every case runs through the real `PluginManager` + `LiveServerHost`: live events are
 //! dispatched on the bus, the pipeline flushes to SQLite, `/co` commands mutate the world, and
