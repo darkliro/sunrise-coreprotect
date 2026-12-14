@@ -944,8 +944,8 @@ fn apply_containers(
         };
         let pos = BlockPos::new(row.pos.x, row.pos.y, row.pos.z);
         let mut wrote = false;
-        server.with_world(&world_id, &mut |world| {
-            let found = world.with_container(pos, &mut |inventory| {
+        server.with_container_world(&world_id, &mut |view| {
+            let found = view.with_container(pos, &mut |inventory| {
                 wrote = if adding {
                     restoration_stack(
                         material.clone(),
@@ -1273,7 +1273,7 @@ pub fn command_handler(
         + Sync,
 > {
     Box::new(move |context, server, sink| {
-        crate::commands::dispatch(&service, context, server, sink)
+        crate::commands::dispatch(&service, context.actor, context.args, server, sink)
     })
 }
 

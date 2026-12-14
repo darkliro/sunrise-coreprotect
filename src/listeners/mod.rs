@@ -248,6 +248,9 @@ fn value_text(value: &PdcValue) -> String {
             )
         }
         PdcValue::Container(container) => container_text(container),
+        // `PdcValue` is `#[non_exhaustive]`: a tag variant this build does not know must still show
+        // up in the ledger column rather than silently rendering as an empty value.
+        _ => "<unsupported>".to_owned(),
     }
 }
 

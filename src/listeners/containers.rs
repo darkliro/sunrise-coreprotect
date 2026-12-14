@@ -339,7 +339,7 @@ fn snapshot(
     pos: BlockPos,
 ) -> BTreeMap<String, SnapshotStack> {
     let mut totals: BTreeMap<String, SnapshotStack> = BTreeMap::new();
-    server.with_world(world, &mut |view| {
+    server.with_container_world(world, &mut |view| {
         view.with_container(pos, &mut |inventory| {
             for slot in 0..inventory.size() {
                 if let Ok(Some(item)) = inventory.get(slot) {

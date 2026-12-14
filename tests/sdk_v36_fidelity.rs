@@ -14,7 +14,7 @@ use sunrise_plugin_sdk::actor::{CommandActor, VecMessageSink};
 use sunrise_plugin_sdk::block_data::BlockFace;
 use sunrise_plugin_sdk::entity::{EntityId, EquipmentSlot, SpawnReason};
 use sunrise_plugin_sdk::error::SdkResult;
-use sunrise_plugin_sdk::event::{Cancellable, dispatch_event};
+use sunrise_plugin_sdk::event::{Cancellable, dispatch_event, dispatch_event_observe};
 use sunrise_plugin_sdk::events::block::{
     BlockBreakEvent, BlockFertilizeEvent, BlockFormEvent, BlockPlaceEvent, CampfireStartEvent,
 };
@@ -249,8 +249,8 @@ impl Rig {
     fn set_container(&mut self, pos: BlockPos, inventory: Inventory) {
         self.host
             .server_mut()
-            .with_world(&self.world, &mut |world| {
-                world.with_container(pos, &mut |live| *live = inventory.clone());
+            .with_container_world(&self.world, &mut |view| {
+                view.with_container(pos, &mut |live| *live = inventory.clone());
             });
     }
 
@@ -258,8 +258,8 @@ impl Rig {
         let mut count = 0;
         self.host
             .server_mut()
-            .with_world(&self.world, &mut |world| {
-                world.with_container(pos, &mut |inventory| {
+            .with_container_world(&self.world, &mut |view| {
+                view.with_container(pos, &mut |inventory| {
                     for slot in 0..inventory.size() {
                         if let Ok(Some(item)) = inventory.get(slot)
                             && item.material == *material
@@ -276,8 +276,8 @@ impl Rig {
         let mut item = None;
         self.host
             .server_mut()
-            .with_world(&self.world, &mut |world| {
-                world.with_container(pos, &mut |inventory| {
+            .with_container_world(&self.world, &mut |view| {
+                view.with_container(pos, &mut |inventory| {
                     item = inventory.get(slot).ok().flatten().cloned();
                 });
             });
@@ -547,7 +547,7 @@ fn live_container_clicks_and_open_close_roll_back() -> SdkResult<()> {
             pos: closed,
         }),
     };
-    dispatch_event(&mut rig.host, &mut close)?;
+    dispatch_event_observe(&mut rig.host, &mut close)?;
     rig.flush();
 
     assert_eq!(rig.container_count(clicked, &diamond), 4);
@@ -625,7 +625,7 @@ fn container_rollback_restores_item_nbt_and_damage() -> SdkResult<()> {
             pos,
         }),
     };
-    dispatch_event(&mut rig.host, &mut close)?;
+    dispatch_event_observe(&mut rig.host, &mut close)?;
     rig.flush();
     assert_eq!(rig.container_count(pos, &diamond), 0);
 
@@ -1311,7 +1311,7 @@ fn listener_parity_55_families_log_their_rows() -> SdkResult<()> {
         player,
         item: ItemStack::new(MaterialId::parse("minecraft:diamond_pickaxe")?, 1)?,
     };
-    dispatch_event(&mut rig.host, &mut item_break)?;
+    dispatch_event_observe(&mut rig.host, &mut item_break)?;
 
     let mut arrow_pickup = PlayerPickupArrowEvent {
         player,
@@ -1344,14 +1344,14 @@ fn listener_parity_55_families_log_their_rows() -> SdkResult<()> {
         channel: channel::HANDSHAKE_CHANNEL.to_owned(),
         data: handshake_data,
     };
-    dispatch_event(&mut rig.host, &mut handshake)?;
+    dispatch_event_observe(&mut rig.host, &mut handshake)?;
 
     let mut wrong_version = PluginMessageEvent {
         player,
         channel: channel::HANDSHAKE_CHANNEL.to_owned(),
         data: vec![0, 1, b'x', 0, 0, 0, 2],
     };
-    dispatch_event(&mut rig.host, &mut wrong_version)?;
+    dispatch_event_observe(&mut rig.host, &mut wrong_version)?;
 
     rig.flush();
 
@@ -1472,7 +1472,7 @@ fn listener_parity_55_families_log_their_rows() -> SdkResult<()> {
         player,
         quit_message: None,
     };
-    dispatch_event(&mut rig.host, &mut quit)?;
+    dispatch_event_observe(&mut rig.host, &mut quit)?;
     assert!(
         !channels
             .lock()

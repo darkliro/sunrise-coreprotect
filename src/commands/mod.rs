@@ -8,7 +8,6 @@
 use std::sync::Arc;
 
 use sunrise_plugin_sdk::actor::{CommandActor, MessageSink};
-use sunrise_plugin_sdk::command::CommandContext;
 use sunrise_plugin_sdk::error::SdkResult;
 use sunrise_plugin_sdk::manager::PluginContext;
 use sunrise_plugin_sdk::plugin::CommandResult;
@@ -90,11 +89,12 @@ pub fn register(ctx: &mut PluginContext<'_>, service: Arc<CoreProtectService>) -
 /// The handler the plugin registers; also the seam tests call directly.
 pub fn dispatch(
     service: &CoreProtectService,
-    context: &CommandContext<'_>,
+    actor: &CommandActor,
+    args: &[String],
     server: &mut dyn ServerContext,
     sink: &mut dyn MessageSink,
 ) -> CommandResult {
-    let line = context.args.join(" ");
+    let line = args.join(" ");
     let mut tokens = line.split_whitespace();
     let raw = tokens.next().unwrap_or("help");
     let rest: Vec<&str> = tokens.collect();
@@ -103,7 +103,7 @@ pub fn dispatch(
 
     match sub {
         "help" => {
-            if let Err(result) = require(service, context.actor, server, Node::Help) {
+            if let Err(result) = require(service, actor, server, Node::Help) {
                 return result;
             }
             reply(sink, "CoreProtect 22.4 (Sunrise) - /co");
@@ -112,11 +112,11 @@ pub fn dispatch(
             }
             CommandResult::Ok(None)
         }
-        "inspect" => inspect(service, context.actor, server, sink, &rest_line),
-        "lookup" => lookup(service, context.actor, server, sink, &rest_line),
+        "inspect" => inspect(service, actor, server, sink, &rest_line),
+        "lookup" => lookup(service, actor, server, sink, &rest_line),
         "rollback" => change(
             service,
-            context.actor,
+            actor,
             server,
             sink,
             &rest_line,
@@ -124,23 +124,23 @@ pub fn dispatch(
         ),
         "restore" => change(
             service,
-            context.actor,
+            actor,
             server,
             sink,
             &rest_line,
             Direction::Restore,
         ),
-        "undo" => undo(service, context.actor, server, sink),
-        "apply" => apply(service, context.actor, server, sink),
-        "cancel" => cancel(service, context.actor, server, sink),
-        "purge" => purge(service, context.actor, server, sink, &rest_line),
-        "near" => near(service, context.actor, server, sink, &rest_line),
-        "status" => status(service, context.actor, server, sink),
-        "reload" => reload(service, context.actor, server, sink),
-        "consumer" => consumer(service, context.actor, server, sink, &rest_line),
-        "teleport" => teleport(service, context.actor, server, sink, &rest_line),
-        "page" => page(service, context.actor, server, sink, &rest_line),
-        "network-debug" => network_debug(service, context.actor, server, sink, &rest_line),
+        "undo" => undo(service, actor, server, sink),
+        "apply" => apply(service, actor, server, sink),
+        "cancel" => cancel(service, actor, server, sink),
+        "purge" => purge(service, actor, server, sink, &rest_line),
+        "near" => near(service, actor, server, sink, &rest_line),
+        "status" => status(service, actor, server, sink),
+        "reload" => reload(service, actor, server, sink),
+        "consumer" => consumer(service, actor, server, sink, &rest_line),
+        "teleport" => teleport(service, actor, server, sink, &rest_line),
+        "page" => page(service, actor, server, sink, &rest_line),
+        "network-debug" => network_debug(service, actor, server, sink, &rest_line),
         _ => {
             reply(
                 sink,
@@ -1305,12 +1305,7 @@ mod tests {
         let mut server = LiveServerHost::new();
         let actor = CommandActor::console();
         let mut sink = VecMessageSink::new();
-        let context = CommandContext {
-            actor: &actor,
-            label: "co",
-            args: &[line.to_owned()],
-        };
-        let result = dispatch(service, &context, &mut server, &mut sink);
+        let result = dispatch(service, &actor, &[line.to_owned()], &mut server, &mut sink);
         (result, sink.0)
     }
 
@@ -1385,12 +1380,7 @@ mod tests {
 
         let actor = CommandActor::console();
         let mut sink = VecMessageSink::new();
-        let context = CommandContext {
-            actor: &actor,
-            label: "co",
-            args: &["rollback".to_owned()],
-        };
-        let result = dispatch(&service, &context, &mut host, &mut sink);
+        let result = dispatch(&service, &actor, &["rollback".to_owned()], &mut host, &mut sink);
         assert!(result.is_ok(), "{:?}", sink.0);
 
         let mut found = None;
