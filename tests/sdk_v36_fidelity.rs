@@ -381,7 +381,7 @@ impl Rig {
             "leaked Folia tasks"
         );
         assert_eq!(
-            self.host.scheduler_mut().cancel_plugin(PLUGIN_NAME),
+            self.host.cancel_plugin_tasks(PLUGIN_NAME),
             0,
             "leaked scheduler tasks"
         );
