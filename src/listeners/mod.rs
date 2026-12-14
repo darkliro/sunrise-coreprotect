@@ -82,7 +82,7 @@ pub(crate) fn player_place(server: &mut dyn ServerContext, player: PlayerId) -> 
     let mut place = None;
     server.with_player(player, &mut |view| {
         let location = view.location();
-        place = Some((location.world.to_string(), location_position(&location)));
+        place = Some((location.world.key().to_owned(), location_position(&location)));
     });
     place.unwrap_or_default()
 }

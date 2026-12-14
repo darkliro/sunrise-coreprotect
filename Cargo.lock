@@ -188,7 +188,7 @@ dependencies = [
 
 [[package]]
 name = "sunrise-plugin-sdk"
-version = "5.0.0"
+version = "6.0.0"
 
 [[package]]
 name = "syn"

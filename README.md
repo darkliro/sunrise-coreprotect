@@ -3,7 +3,7 @@
 A first-party, [CoreProtect](https://github.com/PlayPro/CoreProtect) 22.4-parity block,
 container and entity logger for [Sunrise](https://playsunrise.net/docs/modding) servers,
 written in Rust against [`sunrise-plugin-sdk`](https://github.com/darkliro/sunrise-plugin-sdk)
-v5.0.0.
+v6.0.0.
 
 The crate owns the whole engine: the SQLite schema and migrations, the bounded async write
 pipeline, the moderator filter grammar, the rollback planner, the listener wiring and the `/co`
@@ -51,21 +51,21 @@ engine is testable without a running server.
 
 ## sunrise-plugin-sdk integration
 
-Built against [`sunrise-plugin-sdk`](https://github.com/darkliro/sunrise-plugin-sdk) v5.0.0.
+Built against [`sunrise-plugin-sdk`](https://github.com/darkliro/sunrise-plugin-sdk) v6.0.0.
 
 | Item | Value |
 |---|---|
 | `Plugin` struct | `CoreProtectPlugin` |
 | Manifest name | `sunrise-coreprotect` |
-| Declared API version | `ApiVersion::new(5, 0)` |
+| Declared API version | `ApiVersion::new(6, 0)` |
 | Registered service | `Arc<CoreProtectService>` (`ctx.register_service`) |
 | `soft_depends` | `sunrise-worldedit` |
 | Command | `/co` |
 | Config | `<plugins>/sunrise-coreprotect/coreprotect.toml`, `[coreprotect]` section |
 | Database | `coreprotect/coreprotect.db` by default |
 
-The path dependency in `Cargo.toml` requires `sunrise-plugin-sdk ^5.0.0`; `Cargo.lock` pins 5.0.0,
-and the plugin advertises API 5.0. The 5.0 cut is a flag day: a 5.0 host rejects 4.x plugins, so
+The path dependency in `Cargo.toml` requires `sunrise-plugin-sdk ^6.0.0`; `Cargo.lock` pins 6.0.0,
+and the plugin advertises API 6.0. The 6.0 cut is a flag day: a 6.0 host rejects 5.x plugins, so
 this crate re-declares its API version rather than relying on a rolling upgrade.
 
 On enable the plugin reads `[coreprotect]`, opens the SQLite store, loads `blacklist.txt`, starts

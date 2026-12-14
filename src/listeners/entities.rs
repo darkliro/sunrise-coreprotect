@@ -98,7 +98,7 @@ pub(crate) fn register(
                     block_at(server, &event.world, event.pos).map(|state| block_material(&state));
                 let mut record = BlockRecord::new(
                     "#entity",
-                    event.world.to_string(),
+                    event.world.key().to_owned(),
                     position(event.pos),
                     Action::EntityChangeBlock,
                 );
@@ -140,7 +140,7 @@ pub(crate) fn register(
                     let old = block_at(server, &world, pos).map(|state| block_material(&state));
                     let mut record = BlockRecord::new(
                         user,
-                        world.to_string(),
+                        world.key().to_owned(),
                         position(pos),
                         Action::BlockExplosion,
                     );
@@ -168,7 +168,7 @@ pub(crate) fn register(
                     .unwrap_or_else(|| location_position(&event.location));
                 let mut record = EntityRecord::new(
                     "#spawn",
-                    event.location.world.to_string(),
+                    event.location.world.key().to_owned(),
                     pos,
                     Action::EntitySpawn,
                     event.entity_type.to_string(),
@@ -235,7 +235,7 @@ pub(crate) fn register(
                     .and_then(|mut killers| killers.take(event.entity_id));
                 let snapshot = entity_snapshot(server, event.entity_id);
                 let (world, pos, kind, data) = match snapshot {
-                    Some((world, kind, pos, data)) => (world.to_string(), pos, kind, data),
+                    Some((world, kind, pos, data)) => (world.key().to_owned(), pos, kind, data),
                     None => (
                         String::new(),
                         Position::default(),
@@ -272,7 +272,7 @@ pub(crate) fn register(
                     .unwrap_or_else(|| "#entity".to_owned());
                 let mut record = ItemRecord::new(
                     user,
-                    world.to_string(),
+                    world.key().to_owned(),
                     position(pos),
                     Action::ItemAdd,
                     event.item.material.to_string(),
@@ -305,7 +305,7 @@ pub(crate) fn register(
                     .unwrap_or_else(|| "#entity".to_owned());
                 let record = ItemRecord::new(
                     user,
-                    world.to_string(),
+                    world.key().to_owned(),
                     position(pos),
                     Action::ItemRemove,
                     item.material.to_string(),
@@ -336,7 +336,7 @@ pub(crate) fn register(
                     .map(|player| player_name(server, player))
                     .unwrap_or_else(|| "#entity".to_owned());
                 let mut record =
-                    EntityRecord::new(user, world.to_string(), pos, Action::EntitySpawn, kind);
+                    EntityRecord::new(user, world.key().to_owned(), pos, Action::EntitySpawn, kind);
                 record.entity_nbt = data.as_deref().map(hex);
                 log(server, &pipeline, LogEvent::Entity(record));
             },
@@ -359,7 +359,7 @@ pub(crate) fn register(
                     .unwrap_or_else(|| "#entity".to_owned());
                 let mut record = BlockRecord::new(
                     user,
-                    event.world.to_string(),
+                    event.world.key().to_owned(),
                     position(event.block),
                     Action::BlockPlace,
                 );
@@ -391,7 +391,7 @@ pub(crate) fn register(
                     .unwrap_or_else(|| "#environment".to_owned());
                 let mut record = BlockRecord::new(
                     user,
-                    event.location.world.to_string(),
+                    event.location.world.key().to_owned(),
                     location_position(&event.location),
                     Action::BlockBreak,
                 );

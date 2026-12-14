@@ -147,7 +147,7 @@ pub(crate) fn register(
                 };
                 let mut record = ContainerRecord::new(
                     user,
-                    world.to_string(),
+                    world.key().to_owned(),
                     position(pos),
                     action,
                     item.material.to_string(),
@@ -205,7 +205,7 @@ pub(crate) fn register(
                 if let Some(item) = event.player_item.as_ref().filter(|item| item.amount > 0) {
                     let mut record = ContainerRecord::new(
                         user.clone(),
-                        world.to_string(),
+                        world.key().to_owned(),
                         pos,
                         Action::ContainerAdd,
                         item.material.to_string(),
@@ -221,7 +221,7 @@ pub(crate) fn register(
                 {
                     let mut record = ContainerRecord::new(
                         user,
-                        world.to_string(),
+                        world.key().to_owned(),
                         pos,
                         Action::ContainerRemove,
                         item.material.to_string(),
@@ -302,7 +302,7 @@ fn log_hopper_move(
     if let Some(InventoryHolder::Block { world, pos }) = source {
         let mut record = ContainerRecord::new(
             user,
-            world.to_string(),
+            world.key().to_owned(),
             position(*pos),
             Action::ContainerRemove,
             item.material.to_string(),
@@ -314,7 +314,7 @@ fn log_hopper_move(
     if let Some(InventoryHolder::Block { world, pos }) = destination {
         let mut record = ContainerRecord::new(
             user,
-            world.to_string(),
+            world.key().to_owned(),
             position(*pos),
             Action::ContainerAdd,
             item.material.to_string(),
@@ -380,7 +380,7 @@ fn log_diff(
         let side = if delta > 0 { after } else { before };
         let mut record = ContainerRecord::new(
             user,
-            world.to_string(),
+            world.key().to_owned(),
             position(pos),
             action,
             material.clone(),

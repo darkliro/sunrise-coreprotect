@@ -179,7 +179,7 @@ pub(crate) fn register(
                     return;
                 };
                 let user = player_name(server, event.player);
-                let mut record = BlockRecord::new(user, world.to_string(), pos, Action::Click);
+                let mut record = BlockRecord::new(user, world.key().to_owned(), pos, Action::Click);
                 record.new_mat = Some(kind);
                 log(server, &pipeline, LogEvent::Block(record));
             },
@@ -248,7 +248,7 @@ pub(crate) fn register(
                 let user = player_name(server, event.player);
                 let mut record = ContainerRecord::new(
                     user,
-                    event.world.to_string(),
+                    event.world.key().to_owned(),
                     position(event.pos),
                     Action::ContainerRemove,
                     event.book.material.to_string(),
@@ -285,7 +285,7 @@ fn handle_interact(
         .lock()
         .map(|inspector| inspector.is_inspecting(&user))
         .unwrap_or(false);
-    let world = event.world.to_string();
+    let world = event.world.key().to_owned();
 
     if inspecting {
         event.set_cancelled(true);

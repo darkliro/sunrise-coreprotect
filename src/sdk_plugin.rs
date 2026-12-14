@@ -1145,7 +1145,7 @@ pub struct CoreProtectPlugin {
 impl CoreProtectPlugin {
     pub fn new() -> Self {
         let mut meta = PluginMeta::new(PLUGIN_NAME, env!("CARGO_PKG_VERSION"))
-            .with_api_version(ApiVersion::new(5, 0));
+            .with_api_version(ApiVersion::new(6, 0));
         meta.soft_depends = vec!["sunrise-worldedit".to_owned()];
         Self {
             meta,
@@ -1239,12 +1239,12 @@ pub fn actor_world(actor: &CommandActor, server: &dyn ServerContext, filter: &Fi
         return world.clone();
     }
     if let Some(location) = actor.location() {
-        return location.world.as_str().to_owned();
+        return location.world.key().to_owned();
     }
     server
         .world_ids()
         .first()
-        .map(|world| world.as_str().to_owned())
+        .map(|world| world.key().to_owned())
         .unwrap_or_else(|| "minecraft:overworld".to_owned())
 }
 
@@ -1300,7 +1300,7 @@ mod tests {
         let plugin = CoreProtectPlugin::new();
         let meta = plugin.meta();
         assert_eq!(meta.name, PLUGIN_NAME);
-        assert_eq!(meta.api_version, Some(ApiVersion::new(5, 0)));
+        assert_eq!(meta.api_version, Some(ApiVersion::new(6, 0)));
         assert_eq!(meta.soft_depends, vec!["sunrise-worldedit".to_owned()]);
     }
 

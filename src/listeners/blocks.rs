@@ -34,7 +34,7 @@ pub(crate) fn register(ctx: &mut PluginContext<'_>, service: Arc<CoreProtectServ
                 let user = player_name(server, event.player);
                 let mut record = BlockRecord::new(
                     user,
-                    event.world.to_string(),
+                    event.world.key().to_owned(),
                     position(event.pos),
                     Action::BlockBreak,
                 );
@@ -57,7 +57,7 @@ pub(crate) fn register(ctx: &mut PluginContext<'_>, service: Arc<CoreProtectServ
                 let user = player_name(server, event.player);
                 let mut record = BlockRecord::new(
                     user,
-                    event.world.to_string(),
+                    event.world.key().to_owned(),
                     position(event.pos),
                     Action::BlockPlace,
                 );
@@ -106,7 +106,7 @@ pub(crate) fn register(ctx: &mut PluginContext<'_>, service: Arc<CoreProtectServ
                         block_at(server, &event.world, pos).map(|state| block_material(&state));
                     let mut record = BlockRecord::new(
                         user,
-                        event.world.to_string(),
+                        event.world.key().to_owned(),
                         position(pos),
                         Action::BlockExplosion,
                     );
@@ -173,7 +173,7 @@ pub(crate) fn register(ctx: &mut PluginContext<'_>, service: Arc<CoreProtectServ
                     .join("\n");
                 let record = MessageRecord::new(
                     user,
-                    event.world.to_string(),
+                    event.world.key().to_owned(),
                     position(event.pos),
                     Action::Sign,
                     message,
@@ -202,7 +202,7 @@ pub(crate) fn register(ctx: &mut PluginContext<'_>, service: Arc<CoreProtectServ
                 }
                 let record = ContainerRecord::new(
                     "#dispenser",
-                    event.world.to_string(),
+                    event.world.key().to_owned(),
                     position(event.pos),
                     Action::ContainerRemove,
                     event.item.material.to_string(),
@@ -226,7 +226,7 @@ pub(crate) fn register(ctx: &mut PluginContext<'_>, service: Arc<CoreProtectServ
                 let target = adjacent(event.block, event.block_face);
                 let mut record = BlockRecord::new(
                     player_name(server, event.player),
-                    event.world.to_string(),
+                    event.world.key().to_owned(),
                     position(target),
                     Action::BlockBucketEmpty,
                 );
@@ -250,7 +250,7 @@ pub(crate) fn register(ctx: &mut PluginContext<'_>, service: Arc<CoreProtectServ
                 }
                 let mut record = BlockRecord::new(
                     player_name(server, event.player),
-                    event.world.to_string(),
+                    event.world.key().to_owned(),
                     position(event.block),
                     Action::BlockBucketFill,
                 );
@@ -281,7 +281,7 @@ pub(crate) fn register(ctx: &mut PluginContext<'_>, service: Arc<CoreProtectServ
                         block_at(server, &event.world, pos).map(|state| block_material(&state));
                     let mut record = BlockRecord::new(
                         "#environment",
-                        event.world.to_string(),
+                        event.world.key().to_owned(),
                         position(pos),
                         Action::BlockPlace,
                     );
@@ -318,7 +318,7 @@ pub(crate) fn register(ctx: &mut PluginContext<'_>, service: Arc<CoreProtectServ
                 for (pos, state) in &event.blocks {
                     let mut record = BlockRecord::new(
                         user.clone(),
-                        event.world.to_string(),
+                        event.world.key().to_owned(),
                         position(*pos),
                         Action::BlockPlace,
                     );
@@ -354,7 +354,7 @@ pub(crate) fn register(ctx: &mut PluginContext<'_>, service: Arc<CoreProtectServ
                 let user = player_name(server, player);
                 let mut record = ItemRecord::new(
                     user,
-                    event.world.to_string(),
+                    event.world.key().to_owned(),
                     position(event.pos),
                     Action::ItemRemove,
                     event.source.material.to_string(),
@@ -394,7 +394,7 @@ fn on_block_burn(
     }
     let mut record = BlockRecord::new(
         "#fire",
-        level.world_id().to_string(),
+        level.world_id().key().to_owned(),
         position(event.pos),
         Action::BlockFire,
     );
@@ -418,7 +418,7 @@ fn on_block_ignite(
     };
     let mut record = BlockRecord::new(
         user,
-        level.world_id().to_string(),
+        level.world_id().key().to_owned(),
         position(event.pos),
         Action::BlockIgnite,
     );
@@ -437,7 +437,7 @@ fn on_block_grow(
     }
     let mut record = BlockRecord::new(
         "#environment",
-        level.world_id().to_string(),
+        level.world_id().key().to_owned(),
         position(event.pos),
         Action::BlockPlace,
     );
@@ -459,7 +459,7 @@ fn on_block_spread(
     let old = level.block(event.pos).map(|state| block_material(&state));
     let mut record = BlockRecord::new(
         "#environment",
-        level.world_id().to_string(),
+        level.world_id().key().to_owned(),
         position(event.pos),
         Action::BlockPlace,
     );
@@ -479,7 +479,7 @@ fn on_block_fade(
     }
     let mut record = BlockRecord::new(
         "#environment",
-        level.world_id().to_string(),
+        level.world_id().key().to_owned(),
         position(event.pos),
         Action::BlockBreak,
     );
@@ -532,7 +532,7 @@ fn on_block_from_to(
     }
     let mut to = BlockRecord::new(
         fluid_user(&material),
-        level.world_id().to_string(),
+        level.world_id().key().to_owned(),
         position(event.to),
         Action::BlockFluidFlow,
     );
@@ -552,7 +552,7 @@ fn on_leaves_decay(
     }
     let mut record = BlockRecord::new(
         "#environment",
-        level.world_id().to_string(),
+        level.world_id().key().to_owned(),
         position(event.pos),
         Action::BlockBreak,
     );
@@ -582,7 +582,7 @@ fn on_block_form(
     }
     let mut record = BlockRecord::new(
         "#liquid",
-        level.world_id().to_string(),
+        level.world_id().key().to_owned(),
         position(event.pos),
         Action::BlockPlace,
     );
@@ -613,7 +613,7 @@ fn log_piston(
     step: i32,
 ) {
     let (dx, dy, dz) = direction.offset();
-    let world = level.world_id().to_string();
+    let world = level.world_id().key().to_owned();
     for &pos in blocks {
         let Some(old) = level.block(pos) else {
             continue;
