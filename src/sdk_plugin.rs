@@ -1145,7 +1145,7 @@ pub struct CoreProtectPlugin {
 impl CoreProtectPlugin {
     pub fn new() -> Self {
         let mut meta = PluginMeta::new(PLUGIN_NAME, env!("CARGO_PKG_VERSION"))
-            .with_api_version(ApiVersion::new(3, 8));
+            .with_api_version(ApiVersion::new(4, 0));
         meta.soft_depends = vec!["sunrise-worldedit".to_owned()];
         Self {
             meta,
@@ -1300,7 +1300,7 @@ mod tests {
         let plugin = CoreProtectPlugin::new();
         let meta = plugin.meta();
         assert_eq!(meta.name, PLUGIN_NAME);
-        assert_eq!(meta.api_version, Some(ApiVersion::new(3, 8)));
+        assert_eq!(meta.api_version, Some(ApiVersion::new(4, 0)));
         assert_eq!(meta.soft_depends, vec!["sunrise-worldedit".to_owned()]);
     }
 
