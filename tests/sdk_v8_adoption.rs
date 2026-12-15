@@ -1,13 +1,14 @@
 //! SDK 8.x capability adoption proof through only public `PluginManager` / `LiveServerHost` APIs.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sunrise_coreprotect::sdk_plugin::{CoreProtectPlugin, CoreProtectService, PLUGIN_NAME};
 use sunrise_plugin_sdk::actor::{CommandActor, VecMessageSink};
 use sunrise_plugin_sdk::batch::ReferenceBatchHost;
-use sunrise_plugin_sdk::effect::EffectEngine;
+use sunrise_plugin_sdk::capabilities::{BatchOwner, HostTeardownToken};
+use sunrise_plugin_sdk::effect::{EffectEngine, EffectPacket};
 use sunrise_plugin_sdk::entity::EquipmentSlot;
 use sunrise_plugin_sdk::error::SdkResult;
 use sunrise_plugin_sdk::event::dispatch_event;
@@ -54,10 +55,112 @@ impl Drop for TempDir {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct BatchStats {
+    opens: usize,
+    sets: usize,
+    flushes: usize,
+    revokes: usize,
+}
+
+struct CountingHandle {
+    inner: Box<dyn BatchHandle>,
+    stats: Arc<Mutex<BatchStats>>,
+}
+
+impl BatchHandle for CountingHandle {
+    fn region(&self) -> &BatchRegion {
+        self.inner.region()
+    }
+
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    fn set_block(&mut self, pos: BlockPos, state: BlockState) -> SdkResult<()> {
+        self.stats.lock().unwrap().sets += 1;
+        self.inner.set_block(pos, state)
+    }
+
+    fn take_blocks(self: Box<Self>) -> Vec<(BlockPos, BlockState)> {
+        let this = *self;
+        this.inner.take_blocks()
+    }
+}
+
+struct SpyBatchHost {
+    inner: ReferenceBatchHost,
+    stats: Arc<Mutex<BatchStats>>,
+    fail_flush: bool,
+}
+
+impl SpyBatchHost {
+    fn new(stats: Arc<Mutex<BatchStats>>) -> Self {
+        Self {
+            inner: ReferenceBatchHost::new(),
+            stats,
+            fail_flush: false,
+        }
+    }
+
+    fn host(&self) -> &LiveServerHost {
+        self.inner.host()
+    }
+
+    fn host_mut(&mut self) -> &mut LiveServerHost {
+        self.inner.host_mut()
+    }
+}
+
+impl BatchHost for SpyBatchHost {
+    fn open_batch(
+        &mut self,
+        owner: &BatchOwner,
+        region: BatchRegion,
+        options: BatchOptions,
+    ) -> SdkResult<Box<dyn BatchHandle>> {
+        self.stats.lock().unwrap().opens += 1;
+        let handle =
+            <ReferenceBatchHost as BatchHost>::open_batch(&mut self.inner, owner, region, options)?;
+        Ok(Box::new(CountingHandle {
+            inner: handle,
+            stats: Arc::clone(&self.stats),
+        }))
+    }
+
+    fn flush_batch(
+        &mut self,
+        owner: &BatchOwner,
+        batch: Box<dyn BatchHandle>,
+    ) -> SdkResult<BatchReport> {
+        self.stats.lock().unwrap().flushes += 1;
+        if self.fail_flush {
+            drop(batch);
+            return Err(SdkError::PluginError(
+                "injected BatchHost flush veto".to_owned(),
+            ));
+        }
+        <ReferenceBatchHost as BatchHost>::flush_batch(&mut self.inner, owner, batch)
+    }
+
+    fn revoke_batches(&mut self, owner: &BatchOwner) -> usize {
+        self.stats.lock().unwrap().revokes += 1;
+        self.inner.revoke_batches(owner)
+    }
+
+    fn revoke_plugin_batches(&mut self, token: &HostTeardownToken, plugin: &str) -> usize {
+        self.inner.revoke_plugin_batches(token, plugin)
+    }
+}
+
 enum Backend {
     Plain(LiveServerHost),
     Capable {
-        batch: ReferenceBatchHost,
+        batch: SpyBatchHost,
         effects: Option<EffectEngine>,
     },
 }
@@ -66,21 +169,25 @@ enum Backend {
 /// optional `EffectEngine`, so one rig can exercise every capability combination.
 struct TestHost {
     backend: Backend,
+    batch_stats: Arc<Mutex<BatchStats>>,
 }
 
 impl TestHost {
     fn plain() -> Self {
         Self {
             backend: Backend::Plain(LiveServerHost::new()),
+            batch_stats: Arc::new(Mutex::new(BatchStats::default())),
         }
     }
 
     fn with_capabilities(effects: bool) -> Self {
+        let batch_stats = Arc::new(Mutex::new(BatchStats::default()));
         Self {
             backend: Backend::Capable {
-                batch: ReferenceBatchHost::new(),
+                batch: SpyBatchHost::new(Arc::clone(&batch_stats)),
                 effects: effects.then(EffectEngine::new),
             },
+            batch_stats,
         }
     }
 
@@ -95,6 +202,27 @@ impl TestHost {
         match &mut self.backend {
             Backend::Plain(host) => host,
             Backend::Capable { batch, .. } => batch.host_mut(),
+        }
+    }
+
+    fn batch_stats(&self) -> BatchStats {
+        *self.batch_stats.lock().unwrap()
+    }
+
+    fn set_batch_fail_flush(&mut self, fail: bool) {
+        match &mut self.backend {
+            Backend::Plain(_) => panic!("plain host has no BatchHost"),
+            Backend::Capable { batch, .. } => batch.fail_flush = fail,
+        }
+    }
+
+    fn take_effect_packets(&mut self) -> Vec<EffectPacket> {
+        match &mut self.backend {
+            Backend::Plain(_) => Vec::new(),
+            Backend::Capable { effects, .. } => effects
+                .as_mut()
+                .map(EffectEngine::take_packets)
+                .unwrap_or_default(),
         }
     }
 }
@@ -381,6 +509,11 @@ impl Rig {
             if let Some(uuid) = spec.uuid {
                 world = world.with_uuid(uuid);
             }
+            for cx in -1..=2 {
+                for cz in -1..=2 {
+                    world.load_chunk(ChunkPos::new(cx, cz));
+                }
+            }
             host.live_mut().server_mut().add_world(world);
         }
 
@@ -582,8 +715,19 @@ fn batch_host_adoption_rollback_and_disable_revokes_batches() -> SdkResult<()> {
     );
     assert_eq!(rig.block(&world, placed).material, MaterialId::AIR);
     assert_eq!(rig.block(&world, broken).material, stone());
+    let stats = rig.host.batch_stats();
+    assert!(stats.opens >= 1, "rollback bypassed BatchHost: {stats:?}");
+    assert!(stats.sets >= 2, "BatchHost staged no writes: {stats:?}");
+    assert!(
+        stats.flushes >= 1,
+        "rollback bypassed BatchHost flush: {stats:?}"
+    );
 
     rig.disable_all()?;
+    assert!(
+        rig.host.batch_stats().revokes >= 1,
+        "on_disable did not revoke batches"
+    );
 
     rig.re_enable()?;
     let reenabled = BlockPos::new(12, 64, 10);
@@ -597,6 +741,44 @@ fn batch_host_adoption_rollback_and_disable_revokes_batches() -> SdkResult<()> {
         "{messages:?}"
     );
     assert_eq!(rig.block(&world, reenabled).material, MaterialId::AIR);
+
+    rig.disable_all()
+}
+
+#[test]
+fn batch_host_flush_error_aborts_rollback_without_direct_fallback() -> SdkResult<()> {
+    let world = WorldId::new("overworld")?;
+    let mut rig = Rig::boot(
+        "batch-veto",
+        TestHost::with_capabilities(false),
+        vec![WorldSpec::new(world.clone())],
+    )?;
+    assert!(ServerContext::batch_host(&mut rig.host).is_some());
+
+    let pos = BlockPos::new(14, 64, 14);
+    rig.place_block(&world, pos)?;
+    rig.flush();
+    assert_eq!(rig.block(&world, pos).material, stone());
+
+    rig.host.set_batch_fail_flush(true);
+    let (result, messages) = rig.dispatch("/co rollback r:#global")?;
+    assert!(
+        matches!(result, CommandResult::Error(_)),
+        "expected rollback error, got {result:?} {messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|line| line.contains("injected BatchHost flush veto")),
+        "{messages:?}"
+    );
+    let stats = rig.host.batch_stats();
+    assert!(stats.opens >= 1 && stats.flushes >= 1, "{stats:?}");
+    assert_eq!(
+        rig.block(&world, pos).material,
+        stone(),
+        "BatchHost failure fell back to apply_direct and mutated the world"
+    );
 
     rig.disable_all()
 }
@@ -656,6 +838,7 @@ fn run_effect_case(with_effects: bool) -> SdkResult<()> {
         with_effects
     );
 
+    let player = rig.player;
     let pos = BlockPos::new(14, 64, 14);
     rig.place_block(&world, pos)?;
     rig.flush();
@@ -667,6 +850,66 @@ fn run_effect_case(with_effects: bool) -> SdkResult<()> {
             .any(|line| line.contains("Inspector enabled")),
         "{messages:?}"
     );
+    let packets = rig.host.take_effect_packets();
+    if with_effects {
+        assert!(
+            packets.iter().any(|packet| matches!(
+                packet,
+                EffectPacket::Particle { owner, particle, .. }
+                    if owner == PLUGIN_NAME && particle.key.key() == "happy_villager"
+            )),
+            "missing inspect particle packet: {packets:?}"
+        );
+        assert!(
+            packets.iter().any(|packet| matches!(
+                packet,
+                EffectPacket::Sound { owner, player: target, sound }
+                    if owner == PLUGIN_NAME
+                        && *target == player
+                        && sound.key.key() == "entity.experience_orb.pickup"
+            )),
+            "missing inspect sound packet: {packets:?}"
+        );
+    } else {
+        assert!(packets.is_empty(), "unexpected effect packets: {packets:?}");
+    }
+
+    let mut hit = PlayerInteractEvent {
+        player,
+        world: world.clone(),
+        action: InteractAction::LeftClickBlock,
+        hand: EquipmentSlot::Hand,
+        clicked_block: Some(pos),
+        block_face: Some(BlockFace::North),
+        item: None,
+        use_interacted_block: EventResult::Default,
+        use_item_in_hand: EventResult::Default,
+    };
+    dispatch_event(&mut rig.host, &mut hit)?;
+    let packets = rig.host.take_effect_packets();
+    if with_effects {
+        assert!(
+            packets.iter().any(|packet| matches!(
+                packet,
+                EffectPacket::Particle { owner, particle, .. }
+                    if owner == PLUGIN_NAME && particle.key.key() == "end_rod"
+            )),
+            "missing inspect-hit particle packet: {packets:?}"
+        );
+        assert!(
+            packets.iter().any(|packet| matches!(
+                packet,
+                EffectPacket::Sound { owner, player: target, sound }
+                    if owner == PLUGIN_NAME
+                        && *target == player
+                        && sound.key.key() == "block.note_block.pling"
+            )),
+            "missing inspect-hit sound packet: {packets:?}"
+        );
+    } else {
+        assert!(packets.is_empty(), "unexpected effect packets: {packets:?}");
+    }
+
     let messages = rig.run_ok("/co inspect");
     assert!(
         messages
@@ -674,6 +917,7 @@ fn run_effect_case(with_effects: bool) -> SdkResult<()> {
             .any(|line| line.contains("Inspector disabled")),
         "{messages:?}"
     );
+    let _ = rig.host.take_effect_packets();
 
     let messages = rig.run_ok("/co rollback r:#global");
     assert!(
@@ -681,6 +925,77 @@ fn run_effect_case(with_effects: bool) -> SdkResult<()> {
         "{messages:?}"
     );
     assert_eq!(rig.block(&world, pos).material, MaterialId::AIR);
+    let packets = rig.host.take_effect_packets();
+    if with_effects {
+        assert!(
+            packets.iter().any(|packet| matches!(
+                packet,
+                EffectPacket::Particle { owner, particle, .. }
+                    if owner == PLUGIN_NAME && particle.key.key() == "cloud"
+            )),
+            "missing rollback particle packet: {packets:?}"
+        );
+        assert!(
+            packets.iter().any(|packet| matches!(
+                packet,
+                EffectPacket::Sound { owner, player: target, sound }
+                    if owner == PLUGIN_NAME
+                        && *target == player
+                        && sound.key.key() == "entity.experience_orb.pickup"
+            )),
+            "missing rollback sound packet: {packets:?}"
+        );
+    } else {
+        assert!(packets.is_empty(), "unexpected effect packets: {packets:?}");
+    }
+
+    rig.disable_all()
+}
+
+#[test]
+fn world_uuid_mismatch_rejects_rollback_with_zero_writes() -> SdkResult<()> {
+    let world = WorldId::new("minecraft:overworld")?;
+    let original = WorldUuid::new(0x1111_2222_3333_4444);
+    let replacement = WorldUuid::new(0x9999_aaaa_bbbb_cccc);
+    let mut rig = Rig::boot(
+        "uuid-mismatch",
+        TestHost::with_capabilities(true),
+        vec![WorldSpec::with_uuid(world.clone(), original)],
+    )?;
+
+    let pos = BlockPos::new(20, 64, 20);
+    rig.place_block(&world, pos)?;
+    rig.flush();
+    assert_eq!(rig.block(&world, pos).material, stone());
+
+    let mut replacement_world = MockWorld::new(world.clone()).with_uuid(replacement);
+    replacement_world.load_chunk(pos.chunk_pos());
+    rig.host
+        .live_mut()
+        .server_mut()
+        .add_world(replacement_world);
+    rig.set_block(&world, pos, stone_state());
+
+    let (result, messages) = rig.dispatch("/co rollback r:#global")?;
+    assert!(
+        matches!(result, CommandResult::Error(_)),
+        "expected WorldUuid mismatch rejection, got {result:?} {messages:?}"
+    );
+    assert!(
+        messages.iter().any(|line| line.contains("UUID changed")),
+        "{messages:?}"
+    );
+    assert_eq!(
+        rig.block(&world, pos).material,
+        stone(),
+        "mismatched-world rollback wrote into the reloaded dimension"
+    );
+    let stats = rig.host.batch_stats();
+    assert_eq!(
+        (stats.opens, stats.sets, stats.flushes),
+        (0, 0, 0),
+        "mismatched rollback reached BatchHost: {stats:?}"
+    );
 
     rig.disable_all()
 }

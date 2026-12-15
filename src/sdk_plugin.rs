@@ -299,12 +299,36 @@ impl CoreProtectService {
         server: &mut dyn ServerContext,
         world_id: &SdkWorldId,
     ) -> WorldUuid {
-        let resolved = server
-            .chunk_world_host()
-            .and_then(|host| host.world_uuid(world_id));
-        let uuid = resolved.unwrap_or_else(|| WorldUuid::for_world_id(world_id));
+        let uuid = Self::current_world_uuid(server, world_id);
         Self::guard(&self.world_uuids).insert(world_id.key().to_owned(), uuid);
         uuid
+    }
+
+    fn current_world_uuid(server: &mut dyn ServerContext, world_id: &SdkWorldId) -> WorldUuid {
+        server
+            .chunk_world_host()
+            .and_then(|host| host.world_uuid(world_id))
+            .unwrap_or_else(|| WorldUuid::for_world_id(world_id))
+    }
+
+    fn check_world_uuid(
+        &self,
+        server: &mut dyn ServerContext,
+        world_id: &SdkWorldId,
+    ) -> Result<WorldUuid, String> {
+        let current = Self::current_world_uuid(server, world_id);
+        let mut tracked = Self::guard(&self.world_uuids);
+        if let Some(recorded) = tracked.get(world_id.key()) {
+            if *recorded != current {
+                return Err(format!(
+                    "world '{}' UUID changed from {recorded} to {current}; refusing rollback into a mismatched world",
+                    world_id.key()
+                ));
+            }
+            return Ok(*recorded);
+        }
+        tracked.insert(world_id.key().to_owned(), current);
+        Ok(current)
     }
 
     fn track_server_worlds(&self, server: &mut dyn ServerContext) {
@@ -727,7 +751,7 @@ impl CoreProtectService {
         let rollback_id = self
             .with_pipeline(|pipeline| pipeline.begin_rollback(user.to_owned(), label.to_owned()))
             .map_err(|error| error.to_string())?;
-        let applied = self.apply_world(server, direction, blocks, containers, entities, items);
+        let applied = self.apply_world(server, direction, blocks, containers, entities, items)?;
         let counts = applied.counts(chunks(blocks));
         let state = match direction {
             Direction::Rollback => RollbackState::RolledBack,
@@ -834,7 +858,7 @@ impl CoreProtectService {
             &rows.containers,
             &rows.entities,
             &rows.items,
-        );
+        )?;
         let counts = applied.counts(chunks(&rows.blocks));
         // A partial world write must leave the move undoable: retrying `/co undo` is the only
         // way to finish the rows the world refused.
@@ -854,9 +878,10 @@ impl CoreProtectService {
         containers: &[ContainerRow],
         entities: &[EntityRow],
         items: &[ItemRow],
-    ) -> AppliedWorld {
-        AppliedWorld {
-            blocks: apply_blocks(self, server, direction, blocks),
+    ) -> Result<AppliedWorld, String> {
+        let blocks = apply_blocks(self, server, direction, blocks)?;
+        Ok(AppliedWorld {
+            blocks,
             containers: apply_containers(server, direction, containers),
             entities: if self.config().rollback_entities {
                 apply_entities(server, direction, entities)
@@ -864,7 +889,7 @@ impl CoreProtectService {
                 AppliedIds::default()
             },
             items: apply_items(server, direction, items),
-        }
+        })
     }
 }
 
@@ -929,12 +954,21 @@ fn emit_inspect_hit_feedback(
     );
 }
 
+fn rollback_budget(config: &CoreProtectConfig, world: &str) -> usize {
+    config
+        .worlds
+        .get(world)
+        .and_then(|overrides| overrides.rollback_blocks_per_tick)
+        .unwrap_or(config.rollback_blocks_per_tick)
+        .max(1) as usize
+}
+
 fn apply_blocks(
     service: &CoreProtectService,
     server: &mut dyn ServerContext,
     direction: Direction,
     rows: &[BlockRow],
-) -> AppliedIds {
+) -> Result<AppliedIds, String> {
     let mut applied = AppliedIds {
         attempted: rows.len(),
         ..AppliedIds::default()
@@ -947,12 +981,13 @@ fn apply_blocks(
         }
     }
     let batch_owner = service.batch_owner();
-    let budget = service.config().rollback_blocks_per_tick.max(1) as usize;
+    let config = service.config();
     for (world, group) in by_world {
         let Some(world_id) = world_id(&world) else {
             continue;
         };
-        service.resolve_world_uuid(server, &world_id);
+        service.check_world_uuid(server, &world_id)?;
+        let budget = rollback_budget(&config, &world);
         let mut plan = RollbackPlan::from_rows(&group, direction);
         while !plan.is_empty() {
             let steps = plan.take(budget);
@@ -974,14 +1009,15 @@ fn apply_blocks(
                 continue;
             }
             if let Some(owner) = batch_owner.as_ref()
-                && apply_batch(server, owner, &world_id, &staged, &mut applied)
+                && server.batch_host().is_some()
             {
+                apply_batch(server, owner, &world_id, &staged, &mut applied)?;
                 continue;
             }
             apply_direct(server, &world_id, &staged, &mut applied);
         }
     }
-    applied
+    Ok(applied)
 }
 
 fn apply_batch(
@@ -990,9 +1026,9 @@ fn apply_batch(
     world_id: &SdkWorldId,
     staged: &[(RecordId, BlockPos, BlockState)],
     applied: &mut AppliedIds,
-) -> bool {
+) -> Result<(), String> {
     let Some(first) = staged.first() else {
-        return true;
+        return Ok(());
     };
     let mut min = first.1;
     let mut max = first.1;
@@ -1004,29 +1040,26 @@ fn apply_batch(
         max.y = max.y.max(pos.y);
         max.z = max.z.max(pos.z);
     }
-    let Ok(region) = BatchRegion::new(world_id.clone(), min, max) else {
-        return false;
-    };
-    let Some(host) = server.batch_host() else {
-        return false;
-    };
+    let region = BatchRegion::new(world_id.clone(), min, max)
+        .map_err(|error| format!("rollback batch region failed: {error}"))?;
+    let host = server
+        .batch_host()
+        .ok_or_else(|| "rollback batch failed: host disappeared mid-rollback".to_owned())?;
     let mut options = BatchOptions::default();
     options.max_entries = Some(staged.len());
-    let Ok(mut batch) = BatchHost::open_batch(host, owner, region, options) else {
-        return false;
-    };
+    let mut batch = BatchHost::open_batch(host, owner, region, options)
+        .map_err(|error| format!("rollback batch open failed: {error}"))?;
     for (_, pos, state) in staged {
-        if batch.set_block(*pos, state.clone()).is_err() {
-            return false;
-        }
+        batch
+            .set_block(*pos, state.clone())
+            .map_err(|error| format!("rollback batch set_block failed: {error}"))?;
     }
-    if BatchHost::flush_batch(host, owner, batch).is_err() {
-        return false;
-    }
+    BatchHost::flush_batch(host, owner, batch)
+        .map_err(|error| format!("rollback batch flush failed: {error}"))?;
     for (record, _, _) in staged {
         applied.ids.push(*record);
     }
-    true
+    Ok(())
 }
 
 fn apply_direct(
@@ -1697,6 +1730,23 @@ mod tests {
         );
         // The host root is untouched: the two paths cannot disagree about which file they mean.
         assert_eq!(host.load_raw(CONFIG_PATH).ok().flatten(), None);
+    }
+
+    #[test]
+    fn per_world_rollback_budget_overrides_the_global_value() {
+        let mut config = CoreProtectConfig {
+            rollback_blocks_per_tick: 64,
+            ..CoreProtectConfig::default()
+        };
+        config.worlds.insert(
+            "minecraft:the_nether".to_owned(),
+            crate::config::WorldOverrides {
+                rollback_blocks_per_tick: Some(7),
+                ..crate::config::WorldOverrides::default()
+            },
+        );
+        assert_eq!(rollback_budget(&config, "minecraft:the_nether"), 7);
+        assert_eq!(rollback_budget(&config, "minecraft:overworld"), 64);
     }
 
     #[test]

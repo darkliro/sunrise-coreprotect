@@ -19,10 +19,10 @@ give you:
 | What you get | Why it matters |
 |---|---|
 | **Zero-GC Rust SQLite logging** | The tick loop only enqueues events into a bounded queue; one Rust worker batches writes into WAL SQLite transactions. A full queue drops and counts events instead of stalling the server. |
-| **`BatchHost` tick-budgeted mass rollbacks** | Rollbacks stage changes into host-managed batches and flush atomically against the live world, with a per-tick block budget and no tick freezes. Batches are owner-scoped and revoked on disable/unload; hosts without `BatchHost` fall back to direct world writes. |
-| **`EffectHost` bounded feedback** | Inspector/rollback acknowledgements emit particles and sounds through the host's per-plugin `PacketBudget`, so feedback stays bounded and can never flood clients. Hosts without `EffectHost` still get full command feedback. |
-| **`WorldUuid` multi-world safety** | Worlds are identified by UUID as well as id, so a renamed or reloaded world cannot redirect a rollback into the wrong dimension. Multi-world rollbacks stay isolated per world. |
-| **`on_disable` zero-leak reload** | Disable stops the worker, unregisters every service, command and listener, and revokes Folia tasks, batches, effects and owner generations. Re-enabling starts a fresh generation with zero leaked state. |
+| **`BatchHost` tick-budgeted mass rollbacks** | Rollbacks stage changes into host-managed chunk batches sized by `rollback_blocks_per_tick` (honouring per-world `[coreprotect.worlds."<dimension id>"]` overrides) and flush atomically against the live world with no tick freezes. Any host batch veto or error aborts the rollback with zero writes instead of falling back to direct writes; hosts without `BatchHost` fall back to direct world writes. Batches are owner-scoped and revoked in `on_disable`. |
+| **`EffectHost` bounded feedback** | Inspector and rollback acknowledgements emit particles and sounds through the host's per-plugin `PacketBudget`, so feedback stays bounded and can never flood clients. `on_disable` drops the `EffectOwner` and the SDK manager cleans up pending effects. Hosts without `EffectHost` still get full command feedback. |
+| **`WorldUuid` multi-world safety** | Worlds are identified by UUID as well as id, so a renamed or reloaded world cannot redirect a rollback into the wrong dimension: a rollback whose world's resolved `WorldUuid` no longer matches the UUID recorded for it is rejected with a clear error. Multi-world rollbacks stay isolated per world. |
+| **`on_disable` zero-leak reload** | Disable stops the worker, unregisters every service, command and listener, revokes owned batches, drops the `EffectOwner` (the SDK manager cleans up pending effects), and releases owned generations and world mappings. Re-enabling starts a fresh generation with zero leaked state. |
 | **2-second local testing + `.smod` readiness** | Boot the real `PluginManager` and scripted actions in-process with `sunrise-plugin sim`, then package the bridge-ready native `.smod` with `sunrise-plugin pack`. |
 
 ## Quick start
@@ -155,10 +155,13 @@ path is absent, so an upgrade keeps its existing configuration and history.
 - A `database_lock` row refuses to open a file another live server holds, so two servers cannot
   write the same history.
 - `/co rollback` and `/co restore` read every matching row in pages, group the plan by chunk and
-  drain it on `rollback_blocks_per_tick`. On hosts with `BatchHost`, block writes are staged and
-  flushed through the host batch seam; otherwise the same plan writes through
-  `ServerContext::with_world`. Each applied row is mirrored into its `*_rolled_back` table, which
-  is what `/co undo` replays.
+  drain it on `rollback_blocks_per_tick`, or on the matching
+  `[coreprotect.worlds."<dimension id>"]` override when configured. On hosts with `BatchHost`,
+  each batch is staged and flushed through the host batch seam; a host veto or open/stage/flush
+  error aborts the rollback with zero writes instead of falling back to direct writes. A rollback
+  into a world whose resolved `WorldUuid` no longer matches the UUID recorded for it is rejected
+  before any write. Otherwise the same plan writes through `ServerContext::with_world`. Each
+  applied row is mirrored into its `*_rolled_back` table, which is what `/co undo` replays.
 - A `#preview` is per player, expires after five minutes, and is applied atomically by `/co apply`.
 - Container and item rows restore `item_nbt`; entity rows restore persistent data. A failed row
   leaves the move pending so a repeated `/co undo` can finish it.
@@ -181,8 +184,9 @@ Built against [`sunrise-plugin-sdk`](https://github.com/darkliro/sunrise-plugin-
 The path dependency in `Cargo.toml` requires `sunrise-plugin-sdk ^8.1.2`. On enable the plugin
 reads `[coreprotect]`, opens the SQLite store, loads `blacklist.txt`, starts the pipeline worker,
 registers the service and `/co`, and subscribes every listener family. On disable it stops the
-worker, unregisters the commands and listeners, releases batches/effects and closes the store.
-The SDK manager's teardown revokes every plugin-owned generation, so `/co reload` and dev
+worker, unregisters the commands and listeners, revokes owned batches, drops the `EffectOwner`
+(the SDK manager cleans up pending effects), clears world mappings and closes the store. The
+SDK manager's teardown revokes every plugin-owned generation, so `/co reload` and dev
 disable/re-enable leave no stale owners, world mappings or tasks behind.
 
 ## Embedding and testing
