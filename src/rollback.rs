@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use super::store::BlockRow;
+use super::store::{BlockRow, RollbackState};
 use super::types::{Position, RecordId, Timestamp};
 
 /// Which state of each row is written back.
@@ -106,6 +106,29 @@ impl RollbackPlan {
     /// The remaining batches, for a test or a `/co status` line.
     pub fn batches(&self) -> &[ChunkBatch] {
         &self.batches
+    }
+}
+
+/// A deferred rollback or restore job draining its remaining block rows across server ticks.
+#[derive(Clone, Debug)]
+pub struct ActiveRollbackJob {
+    pub job_id: RecordId,
+    pub rollback_id: RecordId,
+    pub user: String,
+    pub direction: Direction,
+    pub state: RollbackState,
+    pub remaining_blocks: Vec<BlockRow>,
+    pub total_rows: usize,
+    pub applied_rows: usize,
+}
+
+impl ActiveRollbackJob {
+    pub fn owned_by(&self, user: &str) -> bool {
+        self.user.trim().eq_ignore_ascii_case(user.trim())
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.remaining_blocks.is_empty()
     }
 }
 

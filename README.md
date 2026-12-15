@@ -47,22 +47,29 @@ bridge. `sunrise-plugin check .` validates the crate before packing.
 - **Bounded async pipeline** — tick handlers only enqueue; one worker commits batches on a size
   or time trigger. Queries go through the same worker, and drop/overflow counters are exposed
   through `/co status` and `/co consumer`.
-- **15 `/co` commands** plus `network-debug` — inspect, lookup, rollback, restore, undo, preview
-  apply/cancel, purge, near, status, reload, consumer control, teleport, page and help, with the
-  CoreProtect aliases (`i`, `l`, `rb`, `rs`, `pg`, `tp`).
+- **16 `/co` commands** plus `network-debug` — inspect, lookup, rollback, restore, undo, preview
+  apply/cancel, purge, near, status, reload, consumer control, teleport, page, help and Java
+  CoreProtect import, with the CoreProtect aliases (`i`, `l`, `rb`, `rs`, `pg`, `tp`).
 - **55/55 listener families wired** — blocks, fluids, fire, explosions, pistons, containers,
   hoppers, signs, chat, commands, sessions, usernames, kills, spawns, drops, pickups, crafting,
   food, hanging entities, bone-meal growth, block formation, campfires, item breakage, arrow
   pickups, lectern books, chunk population and the `coreprotect:handshake`/`data` client channel.
+  Container logging records the slot index and item NBT, and open-container diffs flush on
+  player disconnect as well as close.
   [`PARITY_LEDGER.toml`](PARITY_LEDGER.toml) tracks `status = "wired_plugin"` and per-family
   engine emission (54 emitted, 1 pending).
 - **Pseudo-users, permissions and blacklist** — environment actors (`#tnt`, `#creeper`, `#lava`,
   `#water`, ...) are logged and filterable; real `coreprotect.*` permission nodes plus a
   `[coreprotect.permissions]` minimum-op-level fallback; CoreProtect `blacklist.txt` entries are
   re-read by `/co reload`.
-- **Atomic rollback / restore / undo / preview** — chunk-grouped plans drained on a per-tick
-  budget, with item NBT, entity persistent data and an undo mirror written in the same move. A
-  failed write leaves the move pending so `/co undo` can finish it.
+- **Deferred multi-tick rollback / restore / undo / preview** — chunk-grouped plans drain on
+  `rollback_blocks_per_tick`; a plan larger than one tick's budget runs as a deferred multi-tick
+  job with progress across server ticks and `/co cancel` to stop it. Item NBT, container slots,
+  entity persistent data and an undo mirror are written in the same move. A failed write leaves
+  the move pending so `/co undo` can finish it.
+- **Production persistence and migration** — persistent `WorldUuid` in SQLite for every rollback
+  type, an `auto_purge` retention scheduler, unbounded SQL pagination for large plans and
+  `/co import <database.db>` to migrate a Java CoreProtect database.
 
 ## Commands
 
@@ -75,10 +82,11 @@ Root command: `/co`. Console senders bypass permission checks.
 | `/co lookup <filters> [#count\|#summary]` | `/co l` | Search the logs. Without `r:` the search is global, matching CoreProtect 22.x. |
 | `/co rollback <filters> [#preview]` | `/co rb` | Revert matching changes; `#preview` arms `/co apply`. |
 | `/co restore <filters> [#preview]` | `/co rs` | Re-apply matching changes; `#preview` arms `/co apply`. |
-| `/co undo` | — | Undo the last completed rollback or restore. |
+| `/co undo` | — | Undo the caller's own newest completed rollback or restore. |
 | `/co apply` | — | Apply the caller's pending preview (five-minute lifetime). |
-| `/co cancel` | — | Drop the caller's pending preview. |
+| `/co cancel` | — | Drop the caller's pending preview or stop their active multi-tick rollback job. |
 | `/co purge <duration> [#optimize]` | `/co pg` | Delete rows older than the duration; `#optimize` checkpoints and `VACUUM`s. |
+| `/co import <database.db>` | — | Import worlds, users, materials, blocks and containers from a Java CoreProtect SQLite database. |
 | `/co near [radius]` | — | List players within the radius. |
 | `/co status` | — | Show engine, pipeline and database state. |
 | `/co reload` | — | Re-read `[coreprotect]` and `blacklist.txt`. |
@@ -101,11 +109,13 @@ not to `/co lookup`, which searches globally unless `r:` is given.
 - `coreprotect.status`, `coreprotect.consumer`, `coreprotect.give`, `coreprotect.networking`
 - `coreprotect.families.{block,chat,command,sign,click,container,inventory,item,kill,spawn,session,username}`
 
-`/co` stays a gamemaster command, and `/co undo` requires both `rollback` and `restore`. When a
-host does not implement the nodes, `[coreprotect.permissions]` supplies a minimum op level per
-node and lookup family (`2`–`5`, or `"nobody"`); a family with no key inherits the resolved
-`lookup` level, and `give` means nobody when unset, matching CoreProtect. A non-operator only
-reaches a node the table names explicitly.
+`/co` stays a gamemaster command. `/co undo` and `/co apply` are caller-scoped: they act only on
+the caller's own newest move or pending preview, and check the node for that move's direction
+(`coreprotect.rollback` for a rollback preview, `coreprotect.restore` for a restore preview)
+instead of requiring both nodes. When a host does not implement the nodes,
+`[coreprotect.permissions]` supplies a minimum op level per node and lookup family (`2`–`5`, or
+`"nobody"`); a family with no key inherits the resolved `lookup` level, and `give` means nobody
+when unset, matching CoreProtect. A non-operator only reaches a node the table names explicitly.
 
 ## Configuration
 
@@ -127,7 +137,7 @@ max_radius = 100
 rollback_entities = true
 lookup_rows = 5
 command_ui = true
-# auto_purge = "30d"
+# auto_purge = "30d"   # retention scheduler: purge rows older than this on startup and periodically
 
 [coreprotect.storage]
 disable_wal = false
@@ -154,18 +164,42 @@ path is absent, so an upgrade keeps its existing configuration and history.
   on a timer.
 - A `database_lock` row refuses to open a file another live server holds, so two servers cannot
   write the same history.
-- `/co rollback` and `/co restore` read every matching row in pages, group the plan by chunk and
-  drain it on `rollback_blocks_per_tick`, or on the matching
-  `[coreprotect.worlds."<dimension id>"]` override when configured. On hosts with `BatchHost`,
-  each batch is staged and flushed through the host batch seam; a host veto or open/stage/flush
-  error aborts the failing batch with zero writes in that batch and propagates the error (never
-  silently falling back to direct writes). A rollback
-  into a world whose resolved `WorldUuid` no longer matches the UUID recorded for it is rejected
-  before any write. Otherwise the same plan writes through `ServerContext::with_world`. Each
-  applied row is mirrored into its `*_rolled_back` table, which is what `/co undo` replays.
-- A `#preview` is per player, expires after five minutes, and is applied atomically by `/co apply`.
-- Container and item rows restore `item_nbt`; entity rows restore persistent data. A failed row
-  leaves the move pending so a repeated `/co undo` can finish it.
+- `/co rollback` and `/co restore` read every matching row through unbounded SQL pagination (no
+  row cap), group the plan by chunk and drain it on `rollback_blocks_per_tick`, or on the matching
+  `[coreprotect.worlds."<dimension id>"]` override when configured. Plans larger than the
+  per-tick budget run as deferred multi-tick jobs: progress is applied across server ticks and
+  tracked in `rollback_jobs`, and `/co cancel` stops the caller's active job cleanly. On hosts
+  with `BatchHost`, each batch is staged and flushed through the host batch seam; a host veto or
+  open/stage/flush error aborts the failing batch with zero writes in that batch and propagates
+  the error (never silently falling back to direct writes).
+- `WorldUuid` is persisted in the SQLite `worlds` table and verified across every rollback type
+  (blocks, containers, entities and items) before any write. A rollback into a world whose
+  resolved `WorldUuid` no longer matches the recorded UUID is rejected with a clear error and
+  zero writes. Otherwise the same plan writes through `ServerContext::with_world`. Each applied
+  row is mirrored into its `*_rolled_back` table, which is what `/co undo` replays.
+- `/co undo` and `/co apply` are per caller: `/co undo` reverts only the caller's own newest
+  rollback or restore, and a `#preview` is per player, expires after five minutes, and is applied
+  by that caller's `/co apply` (requiring only the permission node matching the preview direction).
+- Container rows record the slot index and `item_nbt`; container and item rows restore
+  `item_nbt`; entity rows restore persistent data. Open-container diffs flush on player
+  disconnect. A failed row leaves the move pending so a repeated `/co undo` can finish it.
+- When `auto_purge` is set, a retention scheduler purges rows older than the configured duration
+  on startup and periodically while the plugin is enabled.
+
+## Migrating from Java CoreProtect
+
+Stop the Java server (or copy its database) and run `/co import <database.db>` from the Sunrise
+console or an operator, for example:
+
+```text
+/co import plugins/CoreProtect/coreprotect.db
+```
+
+The importer reads the Java `co_world`, `co_user`, `co_material_map`, `co_block` and optional
+`co_container` tables and copies worlds, users, materials, blocks and containers into the active
+Sunrise store in one transaction. The Java source is opened read-only; keep a backup of both
+databases before migrating, because imported rows are added to the current history. Imported
+blocks and containers are immediately visible to `/co lookup`, rollback and restore commands.
 
 ## sunrise-plugin-sdk integration
 
@@ -218,9 +252,11 @@ cargo fmt --check
 
 The suite covers schema and migrations, the async pipeline and drop accounting, the filter
 grammar and generated SQL, rollback planning and the undo mirror, interning tables, listener
-families, permissions and blacklist parsing, and the SDK enable/disable lifecycle through the
-real `PluginManager` and `LiveServerHost` — including capability-present and capability-absent
-hosts for `BatchHost`, `EffectHost` and multi-world `WorldUuid` rollbacks.
+families, permissions and blacklist parsing, Java CoreProtect database import, deferred
+multi-tick rollback and cancellation, caller-scoped undo and apply permissions, and the SDK
+enable/disable lifecycle through the real `PluginManager` and `LiveServerHost` — including
+capability-present and capability-absent hosts for `BatchHost`, `EffectHost` and persistent
+multi-world `WorldUuid` rollback checks.
 
 ## License
 

@@ -539,6 +539,32 @@ pub(crate) const USERNAME_SELECT: &str = "SELECT n.id, n.timestamp, u.name, n.ol
 /// The tables every username query reads.
 pub(crate) const USERNAME_FROM: &str = " FROM username_log n JOIN users u ON u.id = n.user_id";
 
+/// Row counts per lookup table, so a multi-table lookup can report its exact total and page
+/// count without fetching every matching row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LookupCounts {
+    pub blocks: i64,
+    pub containers: i64,
+    pub entities: i64,
+    pub items: i64,
+    pub messages: i64,
+    pub sessions: i64,
+    pub usernames: i64,
+}
+
+impl LookupCounts {
+    /// Every matching row across all lookup tables.
+    pub fn total(self) -> i64 {
+        self.blocks
+            .saturating_add(self.containers)
+            .saturating_add(self.entities)
+            .saturating_add(self.items)
+            .saturating_add(self.messages)
+            .saturating_add(self.sessions)
+            .saturating_add(self.usernames)
+    }
+}
+
 /// The SQL of one filtered block query and its bound values.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BlockSql {
@@ -561,7 +587,7 @@ pub fn block_query_sql(
          LIMIT ? OFFSET ?",
         where_clause(conditions)
     );
-    params.push(Value::Integer(i64::from(limit.clamp(1, 1_000))));
+    params.push(Value::Integer(i64::from(limit.max(1))));
     params.push(Value::Integer(i64::from(offset)));
     BlockSql { sql, params }
 }
@@ -581,7 +607,7 @@ pub fn message_query_sql(
          m.id {direction} LIMIT ? OFFSET ?",
         where_clause(conditions)
     );
-    params.push(Value::Integer(i64::from(limit.clamp(1, 1_000))));
+    params.push(Value::Integer(i64::from(limit.max(1))));
     params.push(Value::Integer(i64::from(offset)));
     BlockSql { sql, params }
 }
@@ -601,7 +627,7 @@ pub fn item_query_sql(
          LIMIT ? OFFSET ?",
         where_clause(conditions)
     );
-    params.push(Value::Integer(i64::from(limit.clamp(1, 1_000))));
+    params.push(Value::Integer(i64::from(limit.max(1))));
     params.push(Value::Integer(i64::from(offset)));
     BlockSql { sql, params }
 }
@@ -615,7 +641,7 @@ pub fn session_query_sql(filter: &Filter, order: Order, limit: u32, offset: u32)
          s.id {direction} LIMIT ? OFFSET ?",
         where_clause(conditions)
     );
-    params.push(Value::Integer(i64::from(limit.clamp(1, 1_000))));
+    params.push(Value::Integer(i64::from(limit.max(1))));
     params.push(Value::Integer(i64::from(offset)));
     BlockSql { sql, params }
 }
@@ -630,7 +656,7 @@ pub fn username_query_sql(filter: &Filter, order: Order, limit: u32, offset: u32
          n.id {direction} LIMIT ? OFFSET ?",
         where_clause(conditions)
     );
-    params.push(Value::Integer(i64::from(limit.clamp(1, 1_000))));
+    params.push(Value::Integer(i64::from(limit.max(1))));
     params.push(Value::Integer(i64::from(offset)));
     BlockSql { sql, params }
 }
@@ -640,6 +666,46 @@ pub fn count_sql(world: &str, filter: &Filter) -> BlockSql {
     let (conditions, params) = conditions(world, filter);
     let sql = format!(
         "SELECT COUNT(*){BLOCK_FROM} WHERE {}",
+        where_clause(conditions)
+    );
+    BlockSql { sql, params }
+}
+
+/// The `SELECT COUNT(*)` form of [`message_query_sql`].
+pub fn count_message_sql(world: &str, filter: &Filter) -> BlockSql {
+    let (conditions, params) = message_conditions(world, filter);
+    let sql = format!(
+        "SELECT COUNT(*){MESSAGE_FROM} WHERE {}",
+        where_clause(conditions)
+    );
+    BlockSql { sql, params }
+}
+
+/// The `SELECT COUNT(*)` form of [`item_query_sql`].
+pub fn count_item_sql(world: &str, filter: &Filter) -> BlockSql {
+    let (conditions, params) = item_conditions(world, filter);
+    let sql = format!(
+        "SELECT COUNT(*){ITEM_FROM} WHERE {}",
+        where_clause(conditions)
+    );
+    BlockSql { sql, params }
+}
+
+/// The `SELECT COUNT(*)` form of [`session_query_sql`].
+pub fn count_session_sql(filter: &Filter) -> BlockSql {
+    let (conditions, params) = session_conditions(filter);
+    let sql = format!(
+        "SELECT COUNT(*){SESSION_FROM} WHERE {}",
+        where_clause(conditions)
+    );
+    BlockSql { sql, params }
+}
+
+/// The `SELECT COUNT(*)` form of [`username_query_sql`].
+pub fn count_username_sql(filter: &Filter) -> BlockSql {
+    let (conditions, params) = username_conditions(filter);
+    let sql = format!(
+        "SELECT COUNT(*){USERNAME_FROM} WHERE {}",
         where_clause(conditions)
     );
     BlockSql { sql, params }
@@ -1344,6 +1410,63 @@ mod tests {
         for key in ["t", "time"] {
             let filter = parse_filter(&format!("{key}:2h"), NOW).unwrap();
             assert_eq!(filter.since, Some(NOW - 7_200), "{key}");
+        }
+    }
+    #[test]
+    fn large_pages_are_not_clamped_to_one_thousand() {
+        let filter = Filter::default();
+        let built = block_query_sql("minecraft:overworld", &filter, Order::NewestFirst, 5_000, 0);
+        assert_eq!(built.params.last(), Some(&Value::Integer(0)));
+        assert_eq!(
+            built.params.get(built.params.len() - 2),
+            Some(&Value::Integer(5_000))
+        );
+        let message = message_query_sql(
+            "minecraft:overworld",
+            &filter,
+            Order::NewestFirst,
+            2_500,
+            50,
+        );
+        assert_eq!(
+            message.params.get(message.params.len() - 2),
+            Some(&Value::Integer(2_500))
+        );
+    }
+
+    #[test]
+    fn lookup_counts_total_every_table() {
+        let counts = LookupCounts {
+            blocks: 3,
+            containers: 2,
+            entities: 1,
+            items: 4,
+            messages: 5,
+            sessions: 6,
+            usernames: 7,
+        };
+        assert_eq!(counts.total(), 28);
+    }
+
+    #[test]
+    fn every_lookup_table_has_a_count_sql() {
+        let filter = parse_filter("u:Alice t:1h", NOW).unwrap();
+        for (sql, table) in [
+            (count_sql("minecraft:overworld", &filter).sql, "block_logs"),
+            (
+                count_message_sql("minecraft:overworld", &filter).sql,
+                "message_logs",
+            ),
+            (
+                count_item_sql("minecraft:overworld", &filter).sql,
+                "item_logs",
+            ),
+            (count_session_sql(&filter).sql, "session_logs"),
+            (count_username_sql(&filter).sql, "username_log"),
+        ] {
+            assert!(sql.starts_with("SELECT COUNT(*)"), "{sql}");
+            assert!(sql.contains(table), "{sql}");
+            assert!(sql.contains("WHERE"), "{sql}");
         }
     }
 }

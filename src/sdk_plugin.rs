@@ -12,6 +12,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use sunrise_plugin_sdk::actor::CommandActor;
 use sunrise_plugin_sdk::block_data::BlockEntityData;
@@ -19,11 +20,14 @@ use sunrise_plugin_sdk::capabilities::{BatchHost, BatchOptions, BatchOwner, Batc
 use sunrise_plugin_sdk::command::{ArgSpec, CommandSpec};
 use sunrise_plugin_sdk::config::ConfigStore;
 use sunrise_plugin_sdk::effect::{EffectHost, EffectOwner};
+use sunrise_plugin_sdk::entity::{EntityId, EntityUuid};
 use sunrise_plugin_sdk::error::{SdkError, SdkResult};
 use sunrise_plugin_sdk::event::EventPriority;
 use sunrise_plugin_sdk::events::player::{InteractAction, PlayerInteractEvent};
 use sunrise_plugin_sdk::feedback::{Particle, Sound, SoundCategory};
+use sunrise_plugin_sdk::folia::FoliaTaskId;
 use sunrise_plugin_sdk::identity::{PlayerId, WorldId as SdkWorldId};
+use sunrise_plugin_sdk::inventory::Inventory;
 use sunrise_plugin_sdk::item::{ItemStack, MaterialId};
 use sunrise_plugin_sdk::manager::{Plugin, PluginContext};
 use sunrise_plugin_sdk::pdc::NamespacedKey;
@@ -37,11 +41,12 @@ use crate::blacklist::{Blacklist, BlacklistEntry};
 use crate::config::CoreProtectConfig;
 use crate::inspect::{Click, Face, Inspector, Lookup, action_label, format_row, inspect_target};
 use crate::pipeline::{LogPipeline, PipelineError, PipelineSnapshot, PushOutcome, StoreResult};
-use crate::query::{Filter, Order};
-use crate::rollback::{Direction, PREVIEW_TTL, RollbackPlan};
+use crate::query::{Filter, LookupCounts, Order};
+use crate::rollback::{ActiveRollbackJob, Direction, PREVIEW_TTL, RollbackPlan};
+use crate::store::java_import::{JavaImportStats, import_java_coreprotect_db};
 use crate::store::{
     BlockRow, ContainerRow, EntityRow, ItemRow, RollbackInfo, RollbackRows, RollbackState,
-    SqliteStore, StoreError,
+    SqliteStore, StoreError, StoreOptions,
 };
 use crate::types::{Action, LogEvent, Position, RecordId, Timestamp, unix_now};
 
@@ -149,6 +154,7 @@ pub struct CoreProtectService {
     batch_owner: Mutex<Option<BatchOwner>>,
     effect_owner: Mutex<Option<EffectOwner>>,
     world_uuids: Mutex<HashMap<String, WorldUuid>>,
+    active_rollback_jobs: Mutex<Vec<ActiveRollbackJob>>,
 }
 
 /// The blacklist lookup one event resolves to, shared by the server-bus and direct funnels.
@@ -256,6 +262,7 @@ impl CoreProtectService {
             batch_owner: Mutex::new(None),
             effect_owner: Mutex::new(None),
             world_uuids: Mutex::new(HashMap::new()),
+            active_rollback_jobs: Mutex::new(Vec::new()),
         }
     }
 
@@ -281,6 +288,47 @@ impl CoreProtectService {
 
     fn clear_world_uuids(&self) {
         Self::guard(&self.world_uuids).clear();
+    }
+
+    fn with_aux_store<T>(
+        &self,
+        operation: impl FnOnce(&SqliteStore) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let store = if self.database == Path::new(":memory:") {
+            SqliteStore::open_in_memory()?
+        } else {
+            SqliteStore::open_with(
+                &self.database,
+                StoreOptions {
+                    wal: false,
+                    database_lock: false,
+                    checkpoint_seconds: 0,
+                },
+            )?
+        };
+        operation(&store)
+    }
+
+    fn persist_world_uuid(&self, world: &str, uuid: WorldUuid) -> Result<(), String> {
+        if self.database == Path::new(":memory:") {
+            return Ok(());
+        }
+        self.with_aux_store(|store| store.record_or_verify_world_uuid(world, uuid))
+            .map_err(|error| match error {
+                StoreError::Corrupt("world uuid mismatch") => format!(
+                    "world '{world}' UUID mismatch: the database already recorded a different UUID for this world"
+                ),
+                other => format!("persist world '{world}' UUID failed: {other}"),
+            })
+    }
+
+    fn persisted_world_uuid(&self, world: &str) -> Option<String> {
+        if self.database == Path::new(":memory:") {
+            return None;
+        }
+        self.with_aux_store(|store| store.world_uuid(world))
+            .ok()
+            .flatten()
     }
 
     /// The tracked UUID for `world`, once resolved from the host or its deterministic fallback.
@@ -317,6 +365,14 @@ impl CoreProtectService {
         world_id: &SdkWorldId,
     ) -> Result<WorldUuid, String> {
         let current = Self::current_world_uuid(server, world_id);
+        if let Some(stored) = self.persisted_world_uuid(world_id.key())
+            && stored != current.to_string()
+        {
+            return Err(format!(
+                "world '{}' UUID changed from {stored} to {current}; refusing rollback into a mismatched world",
+                world_id.key()
+            ));
+        }
         let mut tracked = Self::guard(&self.world_uuids);
         if let Some(recorded) = tracked.get(world_id.key()) {
             if *recorded != current {
@@ -331,11 +387,13 @@ impl CoreProtectService {
         Ok(current)
     }
 
-    fn track_server_worlds(&self, server: &mut dyn ServerContext) {
+    fn track_server_worlds(&self, server: &mut dyn ServerContext) -> Result<(), String> {
         let ids = server.world_ids();
         for id in ids {
-            self.resolve_world_uuid(server, &id);
+            let uuid = self.resolve_world_uuid(server, &id);
+            self.persist_world_uuid(id.key(), uuid)?;
         }
+        Ok(())
     }
 
     fn emit_feedback(
@@ -578,8 +636,121 @@ impl CoreProtectService {
         self.with_pipeline(|pipeline| pipeline.summary(world, filter))
     }
 
+    pub fn lookup_counts(&self, world: &str, filter: Filter) -> Result<LookupCounts, StoreError> {
+        let blocks = self.count(world, filter.clone())?;
+        let containers =
+            count_pages(|limit, offset| self.containers(world, filter.clone(), limit, offset))?;
+        let entities =
+            count_pages(|limit, offset| self.entities(world, filter.clone(), limit, offset))?;
+        let items = count_pages(|limit, offset| {
+            self.items(world, filter.clone(), Order::NewestFirst, limit, offset)
+        })?;
+        let messages = count_pages(|limit, offset| {
+            self.messages(world, filter.clone(), Order::NewestFirst, limit, offset)
+        })?;
+        let sessions = count_pages(|limit, offset| {
+            self.sessions(filter.clone(), Order::NewestFirst, limit, offset)
+        })?;
+        let usernames = count_pages(|limit, offset| {
+            self.usernames(filter.clone(), Order::NewestFirst, limit, offset)
+        })?;
+        Ok(LookupCounts {
+            blocks,
+            containers,
+            entities,
+            items,
+            messages,
+            sessions,
+            usernames,
+        })
+    }
+
     pub fn purge_before(&self, before: Timestamp) -> Result<usize, StoreError> {
         self.with_pipeline(|pipeline| pipeline.purge_before(before))
+    }
+
+    pub fn purge_with_filter(
+        &self,
+        world_name: Option<&str>,
+        user_name: Option<&str>,
+        older_than_secs: Option<i64>,
+    ) -> Result<usize, StoreError> {
+        if self.database == Path::new(":memory:") {
+            return match older_than_secs {
+                Some(seconds) => self.purge_before(unix_now().saturating_sub(seconds)),
+                None => Ok(0),
+            };
+        }
+        let world_id = match world_name {
+            Some(name) => self.lookup_id("worlds", name)?,
+            None => None,
+        };
+        let user_id = match user_name {
+            Some(name) => self.lookup_id("users", name)?,
+            None => None,
+        };
+        self.with_aux_store(|store| store.purge_with_filter(world_id, user_id, older_than_secs))
+    }
+
+    fn lookup_id(&self, table: &str, name: &str) -> Result<Option<i64>, StoreError> {
+        if self.database == Path::new(":memory:") {
+            return Ok(None);
+        }
+        let conn = Connection::open(&self.database)?;
+        let id = match table {
+            "worlds" => conn
+                .query_row("SELECT id FROM worlds WHERE name = ?1", [name], |row| {
+                    row.get(0)
+                })
+                .optional()?,
+            "users" => conn
+                .query_row("SELECT id FROM users WHERE name = ?1", [name], |row| {
+                    row.get(0)
+                })
+                .optional()?,
+            _ => None,
+        };
+        Ok(id)
+    }
+
+    pub fn import_java_db(&self, path: &Path) -> Result<JavaImportStats, String> {
+        if self.database == Path::new(":memory:") {
+            return Err("cannot import into an in-memory CoreProtect database".to_owned());
+        }
+        self.flush()?;
+        let mut conn = Connection::open(&self.database)
+            .map_err(|error| format!("open destination database: {error}"))?;
+        conn.busy_timeout(Duration::from_secs(5))
+            .map_err(|error| format!("configure destination database: {error}"))?;
+        import_java_coreprotect_db(path, &mut conn)
+    }
+
+    fn container_slot(&self, row: &ContainerRow) -> Option<usize> {
+        if self.database == Path::new(":memory:") {
+            return None;
+        }
+        let conn = Connection::open(&self.database).ok()?;
+        conn.busy_timeout(Duration::from_secs(1)).ok()?;
+        let source: Option<i64> = conn
+            .query_row(
+                "SELECT slot FROM container_logs WHERE id = ?1",
+                params![row.id],
+                |result| result.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let slot = source.or_else(|| {
+            conn.query_row(
+                "SELECT slot FROM container_rolled_back WHERE original_id = ?1 LIMIT 1",
+                params![row.id],
+                |result| result.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        });
+        slot.and_then(|value| usize::try_from(value).ok())
     }
 
     /// Truncate the WAL and `VACUUM` the database after an explicit `/co purge #optimize`.
@@ -612,6 +783,7 @@ impl CoreProtectService {
         Self::guard(self.inspector.as_ref()).clear();
         Self::guard(&self.previews).clear();
         Self::guard(self.pages.as_ref()).clear();
+        Self::guard(&self.active_rollback_jobs).clear();
     }
 
     // -- inspector ---------------------------------------------------------
@@ -744,6 +916,7 @@ impl CoreProtectService {
         entities: &[EntityRow],
         items: &[ItemRow],
     ) -> Result<(RecordId, AppliedCounts), String> {
+        self.prevalidate_move_worlds(server, blocks, containers, entities, items)?;
         let label = match direction {
             Direction::Rollback => "rollback",
             Direction::Restore => "restore",
@@ -755,32 +928,95 @@ impl CoreProtectService {
             Direction::Rollback => RollbackState::RolledBack,
             Direction::Restore => RollbackState::Restored,
         };
+        let config = self.config();
+        let defer = server.batch_host().is_none() && plan_exceeds_budget(&config, blocks);
+        if defer {
+            let mut remaining = blocks.to_vec();
+            let applied_blocks =
+                match apply_blocks_budget(self, server, direction, &mut remaining, Some(1)) {
+                    Ok(applied) => applied,
+                    Err((partial, error)) => {
+                        return Err(self.discard_or_flag_failed_move(
+                            rollback_id,
+                            state,
+                            &partial,
+                            error,
+                        ));
+                    }
+                };
+            let applied = AppliedWorld {
+                blocks: applied_blocks,
+                containers: apply_containers(self, server, direction, containers),
+                entities: if self.config().rollback_entities {
+                    apply_entities(server, direction, entities)
+                } else {
+                    AppliedIds::default()
+                },
+                items: apply_items(server, direction, items),
+            };
+            self.flag_world(rollback_id, state, &applied)?;
+            let counts = applied.counts(chunks(blocks));
+            if !remaining.is_empty() {
+                let total_rows = blocks.len() + containers.len() + entities.len() + items.len();
+                let job_id = self.create_job_row(user, label, total_rows)?;
+                let applied_rows = counts.total();
+                self.update_job_progress_row(job_id, applied_rows as i64)?;
+                let job = ActiveRollbackJob {
+                    job_id,
+                    rollback_id,
+                    user: user.to_owned(),
+                    direction,
+                    state,
+                    remaining_blocks: remaining,
+                    total_rows,
+                    applied_rows,
+                };
+                Self::guard(&self.active_rollback_jobs).push(job);
+            }
+            self.emit_move_feedback(server, user, direction, blocks);
+            return Ok((rollback_id, counts));
+        }
         let applied = match self.apply_world(server, direction, blocks, containers, entities, items)
         {
             Ok(applied) => applied,
             Err((blocks, error)) => {
-                if blocks.ids.is_empty() {
-                    if let Err(cleanup) =
-                        self.with_pipeline(|pipeline| pipeline.finish_undo(rollback_id))
-                    {
-                        return Err(format!(
-                            "{error}; failed to discard empty rollback row: {cleanup}"
-                        ));
-                    }
-                } else if let Err(flag_error) = self.flag(
-                    rollback_id,
-                    crate::types::Table::Block,
-                    blocks.ids.iter().copied(),
-                    state,
-                ) {
-                    return Err(format!(
-                        "{error}; failed to flag partial rollback rows: {flag_error}"
-                    ));
-                }
-                return Err(error);
+                return Err(self.discard_or_flag_failed_move(rollback_id, state, &blocks, error));
             }
         };
         let counts = applied.counts(chunks(blocks));
+        self.flag_world(rollback_id, state, &applied)?;
+        self.emit_move_feedback(server, user, direction, blocks);
+        Ok((rollback_id, counts))
+    }
+
+    fn discard_or_flag_failed_move(
+        &self,
+        rollback_id: RecordId,
+        state: RollbackState,
+        blocks: &AppliedIds,
+        error: String,
+    ) -> String {
+        if blocks.ids.is_empty() {
+            if let Err(cleanup) = self.with_pipeline(|pipeline| pipeline.finish_undo(rollback_id)) {
+                return format!("{error}; failed to discard empty rollback row: {cleanup}");
+            }
+        } else if let Err(flag_error) = self.flag(
+            rollback_id,
+            crate::types::Table::Block,
+            blocks.ids.iter().copied(),
+            state,
+        ) {
+            return format!("{error}; failed to flag partial rollback rows: {flag_error}");
+        }
+        error
+    }
+
+    fn flag_world(
+        &self,
+        rollback_id: RecordId,
+        state: RollbackState,
+        applied: &AppliedWorld,
+    ) -> Result<(), String> {
         self.flag(
             rollback_id,
             crate::types::Table::Block,
@@ -805,8 +1041,177 @@ impl CoreProtectService {
             applied.items.ids.iter().copied(),
             state,
         )?;
-        self.emit_move_feedback(server, user, direction, blocks);
-        Ok((rollback_id, counts))
+        Ok(())
+    }
+
+    fn prevalidate_move_worlds(
+        &self,
+        server: &mut dyn ServerContext,
+        blocks: &[BlockRow],
+        containers: &[ContainerRow],
+        entities: &[EntityRow],
+        items: &[ItemRow],
+    ) -> Result<(), String> {
+        let mut worlds: Vec<&str> = Vec::new();
+        for row in blocks {
+            let world = row.world.as_str();
+            if !world.is_empty() && !worlds.contains(&world) {
+                worlds.push(world);
+            }
+        }
+        for row in containers {
+            let world = row.world.as_str();
+            if !world.is_empty() && !worlds.contains(&world) {
+                worlds.push(world);
+            }
+        }
+        for row in entities {
+            let world = row.world.as_str();
+            if !world.is_empty() && !worlds.contains(&world) {
+                worlds.push(world);
+            }
+        }
+        for row in items {
+            let world = row.world.as_str();
+            if !world.is_empty() && !worlds.contains(&world) {
+                worlds.push(world);
+            }
+        }
+        for world in worlds {
+            if let Some(world_id) = world_id(world) {
+                self.check_world_uuid(server, &world_id)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn create_job_row(
+        &self,
+        user: &str,
+        kind: &str,
+        total_rows: usize,
+    ) -> Result<RecordId, String> {
+        let user_id = self
+            .lookup_id("users", user)
+            .map_err(|error| error.to_string())?;
+        self.with_aux_store(|store| store.create_rollback_job(user_id, kind, total_rows as i64))
+            .map_err(|error| error.to_string())
+    }
+
+    fn update_job_progress_row(&self, job_id: RecordId, applied_rows: i64) -> Result<(), String> {
+        self.with_aux_store(|store| store.update_rollback_job_progress(job_id, applied_rows))
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    fn finish_job_row(&self, job_id: RecordId) -> Result<(), String> {
+        self.with_aux_store(|store| store.finish_rollback_job(job_id))
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    fn cancel_job_row(&self, job_id: RecordId) -> Result<(), String> {
+        self.with_aux_store(|store| store.cancel_rollback_job(job_id))
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    fn tick_rollback_jobs(&self, server: &mut dyn ServerContext) {
+        let jobs = {
+            let mut guard = Self::guard(&self.active_rollback_jobs);
+            std::mem::take(&mut *guard)
+        };
+        if jobs.is_empty() {
+            return;
+        }
+        let mut keep = Vec::new();
+        for mut job in jobs {
+            match self.advance_rollback_job(server, &mut job) {
+                Ok(true) => {}
+                Ok(false) => keep.push(job),
+                Err(_) => {
+                    let _ = self.cancel_job_row(job.job_id);
+                }
+            }
+        }
+        if !keep.is_empty() {
+            Self::guard(&self.active_rollback_jobs).extend(keep);
+        }
+    }
+
+    fn advance_rollback_job(
+        &self,
+        server: &mut dyn ServerContext,
+        job: &mut ActiveRollbackJob,
+    ) -> Result<bool, String> {
+        if job.is_complete() {
+            self.finish_job_row(job.job_id)?;
+            return Ok(true);
+        }
+        let applied = match apply_blocks_budget(
+            self,
+            server,
+            job.direction,
+            &mut job.remaining_blocks,
+            Some(1),
+        ) {
+            Ok(applied) => applied,
+            Err((partial, error)) => {
+                if !partial.ids.is_empty() {
+                    let _ = self.flag(
+                        job.rollback_id,
+                        crate::types::Table::Block,
+                        partial.ids.iter().copied(),
+                        job.state,
+                    );
+                    job.applied_rows += partial.ids.len();
+                    let _ = self.update_job_progress_row(job.job_id, job.applied_rows as i64);
+                }
+                return Err(error);
+            }
+        };
+        if !applied.ids.is_empty() {
+            self.flag(
+                job.rollback_id,
+                crate::types::Table::Block,
+                applied.ids.iter().copied(),
+                job.state,
+            )?;
+            job.applied_rows += applied.ids.len();
+            self.update_job_progress_row(job.job_id, job.applied_rows as i64)?;
+        }
+        if job.is_complete() {
+            self.finish_job_row(job.job_id)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub fn cancel_active_rollback(&self, user_name: &str) -> Result<usize, String> {
+        let cancelled = {
+            let mut guard = Self::guard(&self.active_rollback_jobs);
+            let jobs = std::mem::take(&mut *guard);
+            let (cancelled, kept): (Vec<_>, Vec<_>) =
+                jobs.into_iter().partition(|job| job.owned_by(user_name));
+            *guard = kept;
+            cancelled
+        };
+        let count = cancelled.len();
+        for job in cancelled {
+            self.cancel_job_row(job.job_id)?;
+        }
+        Ok(count)
+    }
+
+    fn cancel_all_active_rollbacks(&self) {
+        let jobs = {
+            let mut guard = Self::guard(&self.active_rollback_jobs);
+            std::mem::take(&mut *guard)
+        };
+        for job in jobs {
+            let _ = self.cancel_job_row(job.job_id);
+        }
     }
 
     fn emit_move_feedback(
@@ -864,7 +1269,35 @@ impl CoreProtectService {
         &self,
         server: &mut dyn ServerContext,
     ) -> Result<Option<(RollbackInfo, AppliedCounts)>, String> {
-        let Some(info) = self.last_rollback()? else {
+        self.undo_last_for_user(server, None)
+    }
+
+    fn last_rollback_for_user(&self, user: &str) -> Result<Option<RollbackInfo>, String> {
+        if let Some(user_id) = self
+            .lookup_id("users", user)
+            .map_err(|error| error.to_string())?
+        {
+            let info = self
+                .with_aux_store(|store| store.last_rollback_for_user(user_id))
+                .map_err(|error| error.to_string())?;
+            return Ok(info);
+        }
+        Ok(self
+            .last_rollback()?
+            .filter(|info| info.user.eq_ignore_ascii_case(user.trim())))
+    }
+
+    /// Undo the newest move by `user_name`, or the newest move overall when `None`.
+    pub fn undo_last_for_user(
+        &self,
+        server: &mut dyn ServerContext,
+        user_name: Option<&str>,
+    ) -> Result<Option<(RollbackInfo, AppliedCounts)>, String> {
+        let info = match user_name {
+            Some(user) => self.last_rollback_for_user(user)?,
+            None => self.last_rollback()?,
+        };
+        let Some(info) = info else {
             return Ok(None);
         };
         let rows: RollbackRows = self
@@ -905,10 +1338,15 @@ impl CoreProtectService {
         entities: &[EntityRow],
         items: &[ItemRow],
     ) -> Result<AppliedWorld, (AppliedIds, String)> {
+        if let Err(error) =
+            self.prevalidate_move_worlds(server, blocks, containers, entities, items)
+        {
+            return Err((AppliedIds::default(), error));
+        }
         let blocks = apply_blocks(self, server, direction, blocks)?;
         Ok(AppliedWorld {
             blocks,
-            containers: apply_containers(server, direction, containers),
+            containers: apply_containers(self, server, direction, containers),
             entities: if self.config().rollback_entities {
                 apply_entities(server, direction, entities)
             } else {
@@ -916,6 +1354,23 @@ impl CoreProtectService {
             },
             items: apply_items(server, direction, items),
         })
+    }
+}
+
+fn count_pages<T>(
+    mut fetch: impl FnMut(u32, u32) -> Result<Vec<T>, StoreError>,
+) -> Result<i64, StoreError> {
+    const PAGE: u32 = 1_000;
+    let mut total = 0i64;
+    let mut offset = 0u32;
+    loop {
+        let rows = fetch(PAGE, offset)?;
+        let count = rows.len() as u32;
+        total = total.saturating_add(i64::from(count));
+        if count < PAGE {
+            return Ok(total);
+        }
+        offset = offset.saturating_add(count);
     }
 }
 
@@ -989,24 +1444,47 @@ fn rollback_budget(config: &CoreProtectConfig, world: &str) -> usize {
         .max(1) as usize
 }
 
+fn plan_exceeds_budget(config: &CoreProtectConfig, blocks: &[BlockRow]) -> bool {
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for row in blocks {
+        match counts
+            .iter_mut()
+            .find(|(world, _)| *world == row.world.as_str())
+        {
+            Some((_, count)) => *count += 1,
+            None => counts.push((row.world.as_str(), 1)),
+        }
+    }
+    counts
+        .into_iter()
+        .any(|(world, count)| count > rollback_budget(config, world))
+}
+
 fn apply_blocks(
     service: &CoreProtectService,
     server: &mut dyn ServerContext,
     direction: Direction,
     rows: &[BlockRow],
 ) -> Result<AppliedIds, (AppliedIds, String)> {
-    let mut applied = AppliedIds {
-        attempted: rows.len(),
-        ..AppliedIds::default()
-    };
-    let mut by_world: Vec<(String, Vec<BlockRow>)> = Vec::new();
-    for row in rows {
-        match by_world.iter_mut().find(|(world, _)| world == &row.world) {
-            Some((_, group)) => group.push(row.clone()),
-            None => by_world.push((row.world.clone(), vec![row.clone()])),
+    let mut remaining = rows.to_vec();
+    apply_blocks_budget(service, server, direction, &mut remaining, None)
+}
+
+fn apply_blocks_budget(
+    service: &CoreProtectService,
+    server: &mut dyn ServerContext,
+    direction: Direction,
+    rows: &mut Vec<BlockRow>,
+    max_batches: Option<usize>,
+) -> Result<AppliedIds, (AppliedIds, String)> {
+    let mut applied = AppliedIds::default();
+    let mut worlds: Vec<String> = Vec::new();
+    for row in rows.iter() {
+        if !worlds.contains(&row.world) {
+            worlds.push(row.world.clone());
         }
     }
-    for (world, _) in &by_world {
+    for world in &worlds {
         if let Some(world_id) = world_id(world)
             && let Err(error) = service.check_world_uuid(server, &world_id)
         {
@@ -1015,41 +1493,58 @@ fn apply_blocks(
     }
     let batch_owner = service.batch_owner();
     let config = service.config();
-    for (world, group) in by_world {
+    let mut batches = 0usize;
+    while let Some(first) = rows.first() {
+        if max_batches.is_some_and(|limit| batches >= limit) {
+            break;
+        }
+        let world = first.world.clone();
         let Some(world_id) = world_id(&world) else {
+            rows.retain(|row| row.world != world);
             continue;
         };
+        let group: Vec<BlockRow> = rows
+            .iter()
+            .filter(|row| row.world == world)
+            .cloned()
+            .collect();
         let budget = rollback_budget(&config, &world);
         let mut plan = RollbackPlan::from_rows(&group, direction);
-        while !plan.is_empty() {
-            let steps = plan.take(budget);
-            let staged: Vec<(RecordId, BlockPos, BlockState)> = steps
-                .iter()
-                .filter_map(|step| {
-                    let state = match step.target.as_deref() {
-                        Some(material) => match MaterialId::parse(material) {
-                            Ok(material) => BlockState::new(material),
-                            Err(_) => return None,
-                        },
-                        None => BlockState::air(),
-                    };
-                    let pos = BlockPos::new(step.pos.x, step.pos.y, step.pos.z);
-                    Some((step.record, pos, state))
-                })
-                .collect();
-            if staged.is_empty() {
-                continue;
-            }
-            if let Some(owner) = batch_owner.as_ref()
-                && server.batch_host().is_some()
-            {
-                if let Err(error) = apply_batch(server, owner, &world_id, &staged, &mut applied) {
-                    return Err((applied, error));
-                }
-                continue;
-            }
-            apply_direct(server, &world_id, &staged, &mut applied);
+        let steps = plan.take(budget);
+        if steps.is_empty() {
+            rows.retain(|row| row.world != world);
+            continue;
         }
+        let consumed: Vec<RecordId> = steps.iter().map(|step| step.record).collect();
+        rows.retain(|row| !consumed.contains(&row.id));
+        applied.attempted += steps.len();
+        let staged: Vec<(RecordId, BlockPos, BlockState)> = steps
+            .iter()
+            .filter_map(|step| {
+                let state = match step.target.as_deref() {
+                    Some(material) => match MaterialId::parse(material) {
+                        Ok(material) => BlockState::new(material),
+                        Err(_) => return None,
+                    },
+                    None => BlockState::air(),
+                };
+                let pos = BlockPos::new(step.pos.x, step.pos.y, step.pos.z);
+                Some((step.record, pos, state))
+            })
+            .collect();
+        batches += 1;
+        if staged.is_empty() {
+            continue;
+        }
+        if let Some(owner) = batch_owner.as_ref()
+            && server.batch_host().is_some()
+        {
+            if let Err(error) = apply_batch(server, owner, &world_id, &staged, &mut applied) {
+                return Err((applied, error));
+            }
+            continue;
+        }
+        apply_direct(server, &world_id, &staged, &mut applied);
     }
     Ok(applied)
 }
@@ -1240,6 +1735,7 @@ fn damage_at(nbt: &str, start: usize) -> Option<u32> {
 }
 
 fn apply_containers(
+    service: &CoreProtectService,
     server: &mut dyn ServerContext,
     direction: Direction,
     rows: &[ContainerRow],
@@ -1262,18 +1758,29 @@ fn apply_containers(
             (Direction::Restore, Action::ContainerAdd) => true,
             (Direction::Restore, _) => false,
         };
+        let slot = service.container_slot(row);
         let pos = BlockPos::new(row.pos.x, row.pos.y, row.pos.z);
         let mut wrote = false;
         server.with_container_world(&world_id, &mut |view| {
             let found = view.with_container(pos, &mut |inventory| {
                 wrote = if adding {
-                    restoration_stack(
+                    let Some(stack) = restoration_stack(
                         material.clone(),
                         u8::try_from(amount).unwrap_or(u8::MAX),
                         row.item_nbt.as_deref(),
-                    )
-                    // `None` means the whole stack fit; leftover items are a partial write.
-                    .is_some_and(|stack| inventory.add_item(stack, 64).is_none())
+                    ) else {
+                        return;
+                    };
+                    if let Some(slot) = slot
+                        && slot < inventory.size()
+                    {
+                        inventory.set(slot, Some(stack)).is_ok()
+                    } else {
+                        // `None` means the whole stack fit; leftover items are a partial write.
+                        inventory.add_item(stack, 64).is_none()
+                    }
+                } else if let Some(slot) = slot {
+                    remove_from_slot(inventory, slot, &material, amount) >= amount
                 } else {
                     inventory.remove_item(&material, amount) >= amount
                 };
@@ -1285,6 +1792,48 @@ fn apply_containers(
         }
     }
     applied
+}
+
+fn remove_from_slot(
+    inventory: &mut Inventory,
+    slot: usize,
+    material: &MaterialId,
+    amount: u32,
+) -> u32 {
+    let existing = match inventory.get(slot) {
+        Ok(Some(stack)) => Some(stack.clone()),
+        Ok(None) => None,
+        Err(_) => return inventory.remove_item(material, amount),
+    };
+    let Some(stack) = existing else {
+        return inventory.remove_item(material, amount);
+    };
+    if &stack.material != material || stack.is_empty() {
+        return inventory.remove_item(material, amount);
+    }
+    let take = u32::from(stack.amount).min(amount);
+    let remaining = stack.amount.saturating_sub(take as u8);
+    let replacement = if remaining == 0 {
+        None
+    } else {
+        let mut stack = stack;
+        stack.amount = remaining;
+        Some(stack)
+    };
+    if inventory.set(slot, replacement).is_err() {
+        return inventory.remove_item(material, amount);
+    }
+    let mut removed = take;
+    if removed < amount {
+        removed += inventory.remove_item(material, amount - removed);
+    }
+    removed
+}
+
+fn decode_entity_uuid(entity_nbt: Option<&str>) -> Option<EntityUuid> {
+    let value = entity_nbt?;
+    let raw = value.strip_prefix(crate::listeners::entities::ENTITY_UUID_PREFIX)?;
+    raw.parse().ok()
 }
 
 fn apply_entities(
@@ -1312,12 +1861,17 @@ fn apply_entities(
             (Direction::Restore, Action::EntityKill) => false,
             (Direction::Restore, _) => true,
         };
+        let expected_uuid = decode_entity_uuid(row.entity_nbt.as_deref());
         let mut wrote = false;
         server.with_world(&world_id, &mut |world| {
             if spawn {
-                let data = row.entity_nbt.as_deref().map(|nbt| {
-                    crate::listeners::unhex(nbt).unwrap_or_else(|| nbt.as_bytes().to_vec())
-                });
+                let data = if expected_uuid.is_some() {
+                    None
+                } else {
+                    row.entity_nbt.as_deref().map(|nbt| {
+                        crate::listeners::unhex(nbt).unwrap_or_else(|| nbt.as_bytes().to_vec())
+                    })
+                };
                 if world
                     .spawn_entity_with_data(&row.entity_type, location.clone(), data)
                     .is_ok()
@@ -1330,14 +1884,30 @@ fn apply_entities(
                     BlockPos::new(row.pos.x + 1, row.pos.y + 1, row.pos.z + 1),
                 );
                 let target = sunrise_plugin_sdk::pdc::NamespacedKey::parse(&row.entity_type).ok();
-                let ids: Vec<_> = world
+                let mut ids: Vec<_> = world
                     .entities_in_box(&bounds)
                     .into_iter()
                     .filter(|entity| target.as_ref().is_none_or(|kind| entity.kind == *kind))
                     .map(|entity| entity.id)
                     .collect();
+                if let Some(uuid) = expected_uuid {
+                    let exact: Vec<_> = ids
+                        .iter()
+                        .copied()
+                        .filter(|id| {
+                            let mut matches = false;
+                            world.with_entity(EntityId::new(*id), &mut |entity| {
+                                matches = entity.entity_uuid() == uuid;
+                            });
+                            matches
+                        })
+                        .collect();
+                    if !exact.is_empty() {
+                        ids = exact;
+                    }
+                }
                 for id in ids {
-                    if world.remove_entity(sunrise_plugin_sdk::entity::EntityId::new(id)) {
+                    if world.remove_entity(EntityId::new(id)) {
                         wrote = true;
                     }
                 }
@@ -1460,6 +2030,8 @@ pub fn load_config(store: &dyn ConfigStore) -> CoreProtectConfig {
 pub struct CoreProtectPlugin {
     meta: PluginMeta,
     service: Option<Arc<CoreProtectService>>,
+    rollback_task: Option<FoliaTaskId>,
+    purge_task: Option<FoliaTaskId>,
 }
 
 impl CoreProtectPlugin {
@@ -1470,6 +2042,8 @@ impl CoreProtectPlugin {
         Self {
             meta,
             service: None,
+            rollback_task: None,
+            purge_task: None,
         }
     }
 
@@ -1494,6 +2068,8 @@ impl Plugin for CoreProtectPlugin {
         config
             .check()
             .map_err(|error| SdkError::ConfigError(error.to_owned()))?;
+        let auto_purge =
+            parse_auto_purge(config.auto_purge.as_deref()).map_err(SdkError::ConfigError)?;
         let service = Arc::new(
             CoreProtectService::open(ctx.data_dir(), config.clone())
                 .map_err(SdkError::PluginError)?,
@@ -1514,7 +2090,9 @@ impl Plugin for CoreProtectPlugin {
         if has_effect_host {
             service.set_effect_owner(Some(ctx.effect_owner()));
         }
-        service.track_server_worlds(ctx.server());
+        service
+            .track_server_worlds(ctx.server())
+            .map_err(SdkError::PluginError)?;
         ctx.register_service(Arc::clone(&service))?;
         crate::commands::register(ctx, Arc::clone(&service))?;
         crate::listeners::register_listeners(ctx, Arc::clone(&service))?;
@@ -1522,12 +2100,50 @@ impl Plugin for CoreProtectPlugin {
         ctx.subscribe::<PlayerInteractEvent>(EventPriority::Monitor, move |event, server| {
             emit_inspect_hit_feedback(&hit_service, event, server);
         });
+        let rollback_service = Arc::clone(&service);
+        let owner = ctx.folia_owner();
+        let rollback_task = ctx.server().global_scheduler_mut().run_at_fixed_rate(
+            &owner,
+            1,
+            1,
+            Box::new(move |server, _handle| {
+                rollback_service.tick_rollback_jobs(server);
+            }),
+        )?;
+        self.rollback_task = Some(rollback_task);
+        if let Some(retention_secs) = auto_purge {
+            if let Err(error) = service.purge_with_filter(None, None, Some(retention_secs)) {
+                ctx.logger().warn(
+                    PLUGIN_NAME,
+                    &format!("auto_purge startup purge failed: {error}"),
+                );
+            }
+            let purge_service = Arc::clone(&service);
+            let purge_owner = ctx.folia_owner();
+            let purge_task = ctx.server().global_scheduler_mut().run_at_fixed_rate(
+                &purge_owner,
+                AUTO_PURGE_PERIOD_TICKS,
+                AUTO_PURGE_PERIOD_TICKS,
+                Box::new(move |_server, _handle| {
+                    let _ = purge_service.purge_with_filter(None, None, Some(retention_secs));
+                }),
+            )?;
+            self.purge_task = Some(purge_task);
+        }
         self.service = Some(service);
         Ok(())
     }
 
     fn on_disable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+        let owner = ctx.folia_owner();
+        if let Some(task) = self.rollback_task.take() {
+            let _ = ctx.server().global_scheduler_mut().cancel(&owner, task);
+        }
+        if let Some(task) = self.purge_task.take() {
+            let _ = ctx.server().global_scheduler_mut().cancel(&owner, task);
+        }
         if let Some(service) = self.service.take() {
+            service.cancel_all_active_rollbacks();
             if let Some(owner) = service.take_batch_owner()
                 && let Some(host) = ctx.server().batch_host()
             {
@@ -1539,6 +2155,55 @@ impl Plugin for CoreProtectPlugin {
         }
         Ok(())
     }
+}
+
+const AUTO_PURGE_PERIOD_TICKS: u64 = 1_200;
+
+fn parse_auto_purge(value: Option<&str>) -> Result<Option<i64>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let bad = || format!("coreprotect.auto_purge `{value}` is not a duration (e.g. 30d, 12h)");
+    let bytes = value.as_bytes();
+    let mut cursor = 0usize;
+    let mut total = 0.0f64;
+    while cursor < bytes.len() {
+        let start = cursor;
+        while cursor < bytes.len() && (bytes[cursor].is_ascii_digit() || bytes[cursor] == b'.') {
+            cursor += 1;
+        }
+        if cursor == start {
+            return Err(bad());
+        }
+        let count: f64 = value[start..cursor].parse().map_err(|_| bad())?;
+        let (multiplier, next) = if value[cursor..].starts_with("mo") {
+            (2_592_000u64, cursor + 2)
+        } else if cursor < bytes.len() {
+            let multiplier = match bytes[cursor] {
+                b's' => 1,
+                b'm' => 60,
+                b'h' => 3_600,
+                b'd' => 86_400,
+                b'w' => 604_800,
+                b'y' => 31_536_000,
+                _ => return Err(bad()),
+            };
+            (multiplier, cursor + 1)
+        } else {
+            (1, cursor)
+        };
+        total += count * multiplier as f64;
+        cursor = next;
+    }
+    if !total.is_finite() || total < 0.0 || total > i64::MAX as f64 {
+        return Err(bad());
+    }
+    let seconds = total.round() as i64;
+    Ok((seconds > 0).then_some(seconds))
 }
 
 /// Read the configured blacklist, defaulting to `<data_dir>/blacklist.txt`.

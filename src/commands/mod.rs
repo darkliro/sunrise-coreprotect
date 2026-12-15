@@ -5,6 +5,8 @@
 //! moderator level, and turns the result into chat lines. World writes for a rollback live in
 //! [`CoreProtectService::apply_move`], so the command handler never touches a world directly.
 
+use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::Arc;
 
 use sunrise_plugin_sdk::actor::{CommandActor, MessageSink};
@@ -17,8 +19,8 @@ use sunrise_plugin_sdk::spatial::Location;
 
 use crate::config::Node;
 use crate::inspect::{DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, action_label, humanize_age};
-use crate::permissions::{Family, Levels, apply_grants};
-use crate::query::{Filter, Flags, Order, RadiusFilter, parse_query};
+use crate::permissions::{Family, Levels, apply_grants, preview_node};
+use crate::query::{Filter, Flags, Order, RadiusFilter, parse_flags, parse_query};
 use crate::rollback::Direction;
 use crate::sdk_plugin::{
     CoreProtectPlugin, CoreProtectService, PLUGIN_NAME, PendingRollback, actor_world,
@@ -41,6 +43,7 @@ pub const ALIASES: &[(&str, &str)] = &[
     ("undo", "undo"),
     ("apply", "apply"),
     ("cancel", "cancel"),
+    ("import", "import"),
     ("purge", "purge"),
     ("pg", "purge"),
     ("near", "near"),
@@ -66,10 +69,14 @@ pub const SUBCOMMANDS: &[(&str, &str)] = &[
         "restore, rs",
         "re-apply matching block changes (<filters> [#preview])",
     ),
-    ("undo", "undo the last rollback or restore"),
+    ("undo [u:<staff>]", "undo your last rollback or restore"),
     ("apply", "apply your pending preview"),
-    ("cancel", "drop your pending preview"),
-    ("purge, pg", "delete rows older than <duration>"),
+    (
+        "cancel",
+        "cancel your pending preview or active rollback job",
+    ),
+    ("import <path>", "import a Java CoreProtect database"),
+    ("purge, pg", "delete rows matching [<filters>] [#optimize]"),
     ("near", "list players within [radius]"),
     ("status", "show the engine and pipeline state"),
     ("reload", "re-read [coreprotect] and blacklist.txt"),
@@ -124,9 +131,10 @@ pub fn dispatch(
             Direction::Rollback,
         ),
         "restore" => change(service, actor, server, sink, &rest_line, Direction::Restore),
-        "undo" => undo(service, actor, server, sink),
-        "apply" => apply(service, actor, server, sink),
-        "cancel" => cancel(service, actor, server, sink),
+        "undo" => undo(service, actor, server, sink, &rest_line),
+        "apply" => apply(service, actor, server, sink, &rest_line),
+        "cancel" => cancel(service, actor, server, sink, &rest_line),
+        "import" => import_db(service, actor, server, sink, &rest_line),
         "purge" => purge(service, actor, server, sink, &rest_line),
         "near" => near(service, actor, server, sink, &rest_line),
         "status" => status(service, actor, server, sink),
@@ -140,7 +148,7 @@ pub fn dispatch(
                 sink,
                 &format!("Unknown /co subcommand `{raw}`; try /co help"),
             );
-            CommandResult::Usage("/co <help|inspect|lookup|rollback|restore|undo|apply|cancel|purge|near|status|reload|consumer|teleport|page|network-debug> [args...]".to_owned())
+            CommandResult::Usage("/co <help|inspect|lookup|rollback|restore|undo|apply|cancel|import|purge|near|status|reload|consumer|teleport|page|network-debug> [args...]".to_owned())
         }
     }
 }
@@ -325,8 +333,30 @@ fn lookup(
     }
 
     let page = filter.page.unwrap_or(1).max(1);
-    let window = page.saturating_mul(rows).min(1_000);
-    match collect(&world, &filter, service, window) {
+    let rows = filter
+        .rows
+        .map(|requested| requested.clamp(1, MAX_PAGE_SIZE))
+        .unwrap_or(rows);
+    let counts = match service.lookup_counts(&world, filter.clone()) {
+        Ok(counts) => counts,
+        Err(error) => {
+            reply(sink, &format!("Lookup failed: {error}"));
+            return CommandResult::Error(error.to_string());
+        }
+    };
+    let total = counts.total().max(0) as usize;
+    let pages = total.div_ceil(rows as usize).max(1) as u32;
+    if page > pages {
+        if !flags.silent {
+            reply(
+                sink,
+                &format!("No rows matched on page {page} (total {total}, {pages} page(s))."),
+            );
+        }
+        return CommandResult::Ok(None);
+    }
+    let window = page.saturating_mul(rows);
+    match collect(&world, &filter, service, window, flags.verbose) {
         Ok(mut lines) => {
             lines.sort_by_key(|(timestamp, _)| std::cmp::Reverse(*timestamp));
             let texts: Vec<String> = lines.into_iter().map(|(_, text)| text).collect();
@@ -334,25 +364,26 @@ fn lookup(
             let end = (start + rows as usize).min(texts.len());
             let slice = texts.get(start..end).unwrap_or(&[]);
             if slice.is_empty() {
-                reply(sink, "No rows matched.");
+                if !flags.silent {
+                    reply(sink, "No rows matched.");
+                }
             } else {
                 reply_lines(sink, slice);
-                let total = texts.len();
-                let pages = total.div_ceil(rows as usize).max(1);
-                if pages > 1 {
+                if pages > 1 && !flags.silent {
                     reply(
                         sink,
                         &format!(
-                            "Page {}/{pages} | prev: /co l page:{} | next: /co l page:{}",
-                            page.min(pages as u32),
+                            "Page {}/{pages} | total {total} | prev: /co l page:{} | next: /co l page:{}",
+                            page.min(pages),
                             page.saturating_sub(1).max(1),
-                            (page + 1).min(pages as u32)
+                            (page + 1).min(pages)
                         ),
                     );
                 }
                 service.remember_page(actor.name(), texts);
             }
             let _ = config;
+            let _ = counts;
             CommandResult::Ok(None)
         }
         Err(error) => {
@@ -367,6 +398,7 @@ fn collect(
     filter: &Filter,
     service: &CoreProtectService,
     limit: u32,
+    verbose: bool,
 ) -> Result<Vec<(Timestamp, String)>, String> {
     let now = unix_now();
     let mut lines: Vec<(Timestamp, String)> = Vec::new();
@@ -375,35 +407,35 @@ fn collect(
         .blocks(world, clone, Order::NewestFirst, limit, 0)
         .map_err(|error| error.to_string())?
     {
-        lines.push((row.timestamp, block_line(&row, now)));
+        lines.push((row.timestamp, block_line(&row, now, verbose)));
     }
     let clone = filter.clone();
     for row in service
         .containers(world, clone, limit, 0)
         .map_err(|error| error.to_string())?
     {
-        lines.push((row.timestamp, container_line(&row, now)));
+        lines.push((row.timestamp, container_line(&row, now, verbose)));
     }
     let clone = filter.clone();
     for row in service
         .entities(world, clone, limit, 0)
         .map_err(|error| error.to_string())?
     {
-        lines.push((row.timestamp, entity_line(&row, now)));
+        lines.push((row.timestamp, entity_line(&row, now, verbose)));
     }
     let clone = filter.clone();
     for row in service
         .items(world, clone, Order::NewestFirst, limit, 0)
         .map_err(|error| error.to_string())?
     {
-        lines.push((row.timestamp, item_line(&row, now)));
+        lines.push((row.timestamp, item_line(&row, now, verbose)));
     }
     let clone = filter.clone();
     for row in service
         .messages(world, clone, Order::NewestFirst, limit, 0)
         .map_err(|error| error.to_string())?
     {
-        lines.push((row.timestamp, message_line(&row, now)));
+        lines.push((row.timestamp, message_line(&row, now, verbose)));
     }
     let clone = filter.clone();
     for row in service
@@ -415,48 +447,68 @@ fn collect(
             Action::SessionLogout => "logged out",
             _ => action_label(row.action),
         };
-        lines.push((
-            row.timestamp,
-            format!("[{}] {} {verb}", humanize_age(now, row.timestamp), row.user),
-        ));
+        let mut text = format!("[{}] {} {verb}", humanize_age(now, row.timestamp), row.user);
+        if verbose {
+            text.push_str(&format!(
+                " [id={} action={}]",
+                row.id,
+                action_label(row.action)
+            ));
+        }
+        lines.push((row.timestamp, text));
     }
     let clone = filter.clone();
     for row in service
         .usernames(clone, Order::NewestFirst, limit, 0)
         .map_err(|error| error.to_string())?
     {
-        lines.push((
-            row.timestamp,
-            format!(
-                "[{}] {} renamed from {} to {}",
-                humanize_age(now, row.timestamp),
-                row.user,
-                row.old_name,
-                row.new_name
-            ),
-        ));
+        let mut text = format!(
+            "[{}] {} renamed from {} to {}",
+            humanize_age(now, row.timestamp),
+            row.user,
+            row.old_name,
+            row.new_name
+        );
+        if verbose {
+            text.push_str(&format!(" [id={}]", row.id));
+        }
+        lines.push((row.timestamp, text));
     }
     Ok(lines)
 }
 
-fn block_line(row: &BlockRow, now: Timestamp) -> String {
+fn block_line(row: &BlockRow, now: Timestamp, verbose: bool) -> String {
     let block = row
         .new_mat
         .as_deref()
         .or(row.old_mat.as_deref())
         .unwrap_or("air");
-    format!(
+    let mut text = format!(
         "[{}] {} {} {} {}",
         humanize_age(now, row.timestamp),
         row.user,
         action_label(row.action),
         block,
         coords(row.pos)
-    )
+    );
+    if verbose {
+        text.push_str(&format!(
+            " [id={} world={} pos={},{},{} old={} new={} rolled_back={}]",
+            row.id,
+            row.world,
+            row.pos.x,
+            row.pos.y,
+            row.pos.z,
+            row.old_mat.as_deref().unwrap_or("-"),
+            row.new_mat.as_deref().unwrap_or("-"),
+            row.rolled_back
+        ));
+    }
+    text
 }
 
-fn container_line(row: &ContainerRow, now: Timestamp) -> String {
-    format!(
+fn container_line(row: &ContainerRow, now: Timestamp, verbose: bool) -> String {
+    let mut text = format!(
         "[{}] {} {} {} x{} {}",
         humanize_age(now, row.timestamp),
         row.user,
@@ -464,22 +516,48 @@ fn container_line(row: &ContainerRow, now: Timestamp) -> String {
         row.material,
         row.amount.abs(),
         coords(row.pos)
-    )
+    );
+    if verbose {
+        text.push_str(&format!(
+            " [id={} world={} pos={},{},{} slot_nbt={} rolled_back={}]",
+            row.id,
+            row.world,
+            row.pos.x,
+            row.pos.y,
+            row.pos.z,
+            row.item_nbt.as_deref().unwrap_or("-"),
+            row.rolled_back
+        ));
+    }
+    text
 }
 
-fn entity_line(row: &EntityRow, now: Timestamp) -> String {
-    format!(
+fn entity_line(row: &EntityRow, now: Timestamp, verbose: bool) -> String {
+    let mut text = format!(
         "[{}] {} {} {} {}",
         humanize_age(now, row.timestamp),
         row.user,
         action_label(row.action),
         row.entity_type,
         coords(row.pos)
-    )
+    );
+    if verbose {
+        text.push_str(&format!(
+            " [id={} world={} pos={},{},{} nbt={} rolled_back={}]",
+            row.id,
+            row.world,
+            row.pos.x,
+            row.pos.y,
+            row.pos.z,
+            row.entity_nbt.as_deref().unwrap_or("-"),
+            row.rolled_back
+        ));
+    }
+    text
 }
 
-fn item_line(row: &ItemRow, now: Timestamp) -> String {
-    format!(
+fn item_line(row: &ItemRow, now: Timestamp, verbose: bool) -> String {
+    let mut text = format!(
         "[{}] {} {} {} x{} {}",
         humanize_age(now, row.timestamp),
         row.user,
@@ -487,17 +565,37 @@ fn item_line(row: &ItemRow, now: Timestamp) -> String {
         row.material,
         row.amount.abs(),
         coords(row.pos)
-    )
+    );
+    if verbose {
+        text.push_str(&format!(
+            " [id={} world={} pos={},{},{} nbt={} rolled_back={}]",
+            row.id,
+            row.world,
+            row.pos.x,
+            row.pos.y,
+            row.pos.z,
+            row.item_nbt.as_deref().unwrap_or("-"),
+            row.rolled_back
+        ));
+    }
+    text
 }
 
-fn message_line(row: &MessageRow, now: Timestamp) -> String {
-    format!(
+fn message_line(row: &MessageRow, now: Timestamp, verbose: bool) -> String {
+    let mut text = format!(
         "[{}] {} {}: {}",
         humanize_age(now, row.timestamp),
         row.user,
         action_label(row.action),
         row.message
-    )
+    );
+    if verbose {
+        text.push_str(&format!(
+            " [id={} world={} pos={},{},{} rolled_back={}]",
+            row.id, row.world, row.pos.x, row.pos.y, row.pos.z, row.rolled_back
+        ));
+    }
+    text
 }
 
 fn coords(pos: Position) -> String {
@@ -685,14 +783,62 @@ fn change(
     }
     if flags.preview {
         let (rows, seconds) = (pending.total_rows(), crate::rollback::PREVIEW_TTL);
+        let config = service.config();
+        let per_tick = usize::try_from(config.rollback_blocks_per_tick)
+            .unwrap_or(usize::MAX)
+            .max(1);
+        let ticks = rows.div_ceil(per_tick);
+        let mut worlds = BTreeSet::new();
+        for row in &pending.blocks {
+            worlds.insert(row.world.as_str());
+        }
+        for row in &pending.containers {
+            worlds.insert(row.world.as_str());
+        }
+        for row in &pending.entities {
+            worlds.insert(row.world.as_str());
+        }
+        for row in &pending.items {
+            worlds.insert(row.world.as_str());
+        }
+        let blocks = pending.blocks.len();
+        let containers = pending.containers.len();
+        let entities = pending.entities.len();
+        let items = pending.items.len();
+        let world_count = worlds.len();
+        let now = unix_now();
+        let verbose_lines: Vec<String> = if flags.verbose {
+            let mut detail = Vec::new();
+            detail.extend(pending.blocks.iter().map(|row| block_line(row, now, true)));
+            detail.extend(
+                pending
+                    .containers
+                    .iter()
+                    .map(|row| container_line(row, now, true)),
+            );
+            detail.extend(
+                pending
+                    .entities
+                    .iter()
+                    .map(|row| entity_line(row, now, true)),
+            );
+            detail.extend(pending.items.iter().map(|row| item_line(row, now, true)));
+            detail
+        } else {
+            Vec::new()
+        };
         service.set_preview(pending);
-        reply(
-            sink,
-            &format!(
-                "Previewing {} row(s); run /co apply within {seconds}s or /co cancel.",
-                rows
-            ),
-        );
+        if !flags.silent {
+            reply(
+                sink,
+                &format!(
+                    "Previewing {rows} row(s): blocks={blocks}, containers={containers}, entities={entities}, items={items}, worlds={world_count}, estimated ticks={ticks} ({per_tick} rows/tick); run /co apply within {seconds}s or /co cancel."
+                ),
+            );
+        }
+        if flags.verbose {
+            reply_lines(sink, &verbose_lines);
+        }
         return CommandResult::Ok(None);
     }
     let (id, counts) = match service.apply_move(
@@ -723,18 +869,20 @@ fn change(
     } else {
         String::new()
     };
-    reply(
-        sink,
-        &format!(
-            "{verb} {} row(s) in {} chunk(s) [rollback #{id}]: {} block(s), {} container(s), {} entity(ies), {} item(s). Use /co undo within the session to revert.{partial}",
-            counts.total(),
-            counts.chunks,
-            counts.blocks,
-            counts.containers,
-            counts.entities,
-            counts.items
-        ),
-    );
+    if !flags.silent {
+        reply(
+            sink,
+            &format!(
+                "{verb} {} row(s) in {} chunk(s) [rollback #{id}]: {} block(s), {} container(s), {} entity(ies), {} item(s). Use /co undo within the session to revert.{partial}",
+                counts.total(),
+                counts.chunks,
+                counts.blocks,
+                counts.containers,
+                counts.entities,
+                counts.items
+            ),
+        );
+    }
     CommandResult::Ok(None)
 }
 
@@ -743,10 +891,9 @@ fn apply(
     actor: &CommandActor,
     server: &mut dyn ServerContext,
     sink: &mut dyn MessageSink,
+    rest: &str,
 ) -> CommandResult {
-    if let Err(result) = require_undo(service, actor, server) {
-        return result;
-    }
+    let flags = parse_flags(rest).unwrap_or_default();
     let Some(pending) = service.take_preview(actor.name()) else {
         reply(
             sink,
@@ -754,6 +901,11 @@ fn apply(
         );
         return CommandResult::Ok(None);
     };
+    let node = preview_node(pending.direction == Direction::Restore);
+    if let Err(result) = require(service, actor, server, node) {
+        service.set_preview(pending);
+        return result;
+    }
     match service.apply_move(
         server,
         actor.name(),
@@ -777,14 +929,16 @@ fn apply(
             } else {
                 String::new()
             };
-            reply(
-                sink,
-                &format!(
-                    "{verb} {} row(s) in {} chunk(s) [rollback #{id}].{partial}",
-                    counts.total(),
-                    counts.chunks
-                ),
-            );
+            if !flags.silent {
+                reply(
+                    sink,
+                    &format!(
+                        "{verb} {} row(s) in {} chunk(s) [rollback #{id}].{partial}",
+                        counts.total(),
+                        counts.chunks
+                    ),
+                );
+            }
         }
         Err(error) => {
             // The move never committed; leave the preview in place so the moderator can retry.
@@ -801,13 +955,36 @@ fn cancel(
     actor: &CommandActor,
     _server: &mut dyn ServerContext,
     sink: &mut dyn MessageSink,
+    rest: &str,
 ) -> CommandResult {
-    if service.cancel_preview(actor.name()) {
-        reply(sink, "Pending preview cancelled.");
-    } else {
-        reply(sink, "No pending preview to cancel.");
+    let flags = parse_flags(rest).unwrap_or_default();
+    let preview_cancelled = service.cancel_preview(actor.name());
+    match service.cancel_active_rollback(actor.name()) {
+        Ok(jobs_cancelled) => {
+            if preview_cancelled || jobs_cancelled > 0 {
+                if !flags.silent {
+                    let mut parts = Vec::new();
+                    if preview_cancelled {
+                        parts.push("pending preview cancelled".to_owned());
+                    }
+                    if jobs_cancelled > 0 {
+                        parts.push(format!("{jobs_cancelled} active rollback job(s) cancelled"));
+                    }
+                    reply(sink, &format!("Cancelled: {}.", parts.join(", ")));
+                }
+            } else {
+                reply(sink, "No pending preview or active rollback to cancel.");
+            }
+            CommandResult::Ok(None)
+        }
+        Err(error) => {
+            if preview_cancelled && !flags.silent {
+                reply(sink, "Pending preview cancelled.");
+            }
+            reply(sink, &format!("Cancel failed: {error}"));
+            CommandResult::Error(error)
+        }
     }
-    CommandResult::Ok(None)
 }
 
 fn undo(
@@ -815,11 +992,32 @@ fn undo(
     actor: &CommandActor,
     server: &mut dyn ServerContext,
     sink: &mut dyn MessageSink,
+    rest: &str,
 ) -> CommandResult {
     if let Err(result) = require_undo(service, actor, server) {
         return result;
     }
-    match service.undo_last(server) {
+    let now = unix_now();
+    let (flags, filter) = match parse_query(rest, now) {
+        Ok(parsed) => (parsed.flags, parsed.filter),
+        Err(error) => {
+            reply(sink, &format!("Bad filter: {error}"));
+            return CommandResult::Usage("/co undo [u:<staff>] [#silent] [#verbose]".to_owned());
+        }
+    };
+    let explicit_user = filter
+        .users
+        .first()
+        .filter(|name| !name.is_empty())
+        .cloned();
+    let target: Option<String> = if explicit_user.is_some() {
+        explicit_user
+    } else if actor.is_console() {
+        None
+    } else {
+        Some(actor.name().to_owned())
+    };
+    match service.undo_last_for_user(server, target.as_deref()) {
         Ok(Some((info, counts))) => {
             if counts.failed() > 0 {
                 reply(
@@ -833,21 +1031,27 @@ fn undo(
                 );
                 return CommandResult::Error("undo incomplete".to_owned());
             }
-            reply(
-                sink,
-                &format!(
-                    "Undid rollback #{} ({} by {}): {} row(s) in {} chunk(s).",
-                    info.id,
-                    info.direction,
-                    info.user,
-                    counts.total(),
-                    counts.chunks
-                ),
-            );
+            if !flags.silent {
+                reply(
+                    sink,
+                    &format!(
+                        "Undid rollback #{} ({} by {}): {} row(s) in {} chunk(s).",
+                        info.id,
+                        info.direction,
+                        info.user,
+                        counts.total(),
+                        counts.chunks
+                    ),
+                );
+            }
             CommandResult::Ok(None)
         }
         Ok(None) => {
-            reply(sink, "There is no rollback left to undo.");
+            let message = match target.as_deref() {
+                Some(user) => format!("There is no rollback by {user} left to undo."),
+                None => "There is no rollback left to undo.".to_owned(),
+            };
+            reply(sink, &message);
             CommandResult::Ok(None)
         }
         Err(error) => {
@@ -869,38 +1073,86 @@ fn purge(
     if let Err(result) = require(service, actor, server, Node::Purge) {
         return result;
     }
+    let now = unix_now();
     let mut optimize = false;
-    let mut duration = None;
+    let mut tokens: Vec<String> = Vec::new();
     for token in rest.split_whitespace() {
         if token.eq_ignore_ascii_case("#optimize") {
             optimize = true;
             continue;
         }
-        let value = token.strip_prefix("t:").unwrap_or(token);
-        duration = parse_duration(value);
-        if duration.is_none() {
-            reply(
-                sink,
-                &format!("`{token}` is not a duration (e.g. 30d, 12h)."),
-            );
-            return CommandResult::Usage("/co purge <duration> [#optimize]".to_owned());
+        if !token.contains(':') && parse_duration(token).is_some() {
+            tokens.push(format!("t:{token}"));
+        } else {
+            tokens.push(token.to_owned());
         }
     }
-    let Some(seconds) = duration else {
-        reply(sink, "Usage: /co purge <duration> [#optimize]");
-        return CommandResult::Usage("/co purge <duration> [#optimize]".to_owned());
+    if tokens.is_empty() {
+        reply(sink, "Usage: /co purge [<filters>] [#optimize]");
+        return CommandResult::Usage("/co purge [<filters>] [#optimize]".to_owned());
+    }
+    let parsed = match parse_query(&tokens.join(" "), now) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            reply(sink, &format!("Bad filter: {error}"));
+            return CommandResult::Usage("/co purge [<filters>] [#optimize]".to_owned());
+        }
     };
-    let before = unix_now().saturating_sub(seconds);
-    match service.purge_before(before) {
+    let flags = parsed.flags;
+    optimize = optimize || flags.optimize;
+    let filter = parsed.filter;
+    if !filter.excluded_users.is_empty() || filter.users.len() > 1 {
+        reply(
+            sink,
+            "Purge accepts at most one `u:<user>` filter and no excluded users.",
+        );
+        return CommandResult::Usage("/co purge [<filters>] [#optimize]".to_owned());
+    }
+    if filter.until.is_some() || filter.radius.is_some() {
+        reply(
+            sink,
+            "Purge supports r:#<world>, u:<user> and t:<duration> filters (no radius/window end).",
+        );
+        return CommandResult::Usage(
+            "/co purge [t:<duration>] [u:<user>] [r:#<world>] [#optimize]".to_owned(),
+        );
+    }
+    let world = if filter.global {
+        None
+    } else {
+        filter.world.as_deref()
+    };
+    let user = filter.users.first().map(String::as_str);
+    let older_than_secs = filter.since.map(|since| now.saturating_sub(since).max(0));
+    let mut detail = Vec::new();
+    if let Some(world) = world {
+        detail.push(format!("world {world}"));
+    }
+    if let Some(user) = user {
+        detail.push(format!("user {user}"));
+    }
+    if let Some(seconds) = older_than_secs {
+        detail.push(format!("older than {seconds}s"));
+    }
+    let detail = if detail.is_empty() {
+        "all rows".to_owned()
+    } else {
+        detail.join(", ")
+    };
+    match service.purge_with_filter(world, user, older_than_secs) {
         Ok(rows) => {
             if optimize {
                 match service.optimize() {
-                    Ok(()) => reply(
-                        sink,
-                        &format!(
-                            "Purged {rows} row(s) older than {seconds}s; database compacted (VACUUM)."
-                        ),
-                    ),
+                    Ok(()) => {
+                        if !flags.silent {
+                            reply(
+                                sink,
+                                &format!(
+                                    "Purged {rows} row(s) matching {detail}; database compacted (VACUUM)."
+                                ),
+                            );
+                        }
+                    }
                     Err(error) => {
                         reply(
                             sink,
@@ -909,17 +1161,59 @@ fn purge(
                         return CommandResult::Error(error);
                     }
                 }
-            } else {
-                reply(
-                    sink,
-                    &format!("Purged {rows} row(s) older than {seconds}s."),
-                );
+            } else if !flags.silent {
+                reply(sink, &format!("Purged {rows} row(s) matching {detail}."));
             }
             CommandResult::Ok(None)
         }
         Err(error) => {
             reply(sink, &format!("Purge failed: {error}"));
             CommandResult::Error(error.to_string())
+        }
+    }
+}
+
+fn import_db(
+    service: &CoreProtectService,
+    actor: &CommandActor,
+    server: &mut dyn ServerContext,
+    sink: &mut dyn MessageSink,
+    rest: &str,
+) -> CommandResult {
+    let allowed = permitted(service, actor, server, Node::Purge)
+        || actor.has_permission(server.permissions(), "coreprotect.admin");
+    if !allowed {
+        return CommandResult::Denied(
+            "You need coreprotect.purge (or admin) permission to import".to_owned(),
+        );
+    }
+    let flags = parse_flags(rest).unwrap_or_default();
+    let raw = rest
+        .split_whitespace()
+        .filter(|token| !token.starts_with('#'))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let path = raw.trim().trim_matches('"').trim_matches('\'');
+    if path.is_empty() {
+        reply(sink, "Usage: /co import <path>");
+        return CommandResult::Usage("/co import <path>".to_owned());
+    }
+    match service.import_java_db(Path::new(path)) {
+        Ok(stats) => {
+            if !flags.silent {
+                reply(
+                    sink,
+                    &format!(
+                        "Imported Java CoreProtect database: worlds={}, users={}, materials={}, blocks={}, containers={}.",
+                        stats.worlds, stats.users, stats.materials, stats.blocks, stats.containers
+                    ),
+                );
+            }
+            CommandResult::Ok(None)
+        }
+        Err(error) => {
+            reply(sink, &format!("Import failed: {error}"));
+            CommandResult::Error(error)
         }
     }
 }

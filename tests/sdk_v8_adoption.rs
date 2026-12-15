@@ -14,18 +14,23 @@ use sunrise_plugin_sdk::entity::EquipmentSlot;
 use sunrise_plugin_sdk::error::SdkResult;
 use sunrise_plugin_sdk::event::dispatch_event;
 use sunrise_plugin_sdk::events::block::{BlockBreakEvent, BlockPlaceEvent};
+use sunrise_plugin_sdk::events::inventory::InventoryClickEvent;
 use sunrise_plugin_sdk::folia::{
     AsyncScheduler, EntityScheduler, GlobalRegionScheduler, RegionScheduler,
 };
-use sunrise_plugin_sdk::identity::{PlayerId, PlayerRef, WorldId};
-use sunrise_plugin_sdk::item::MaterialId;
+use sunrise_plugin_sdk::identity::{InventoryId, PlayerId, PlayerRef, WorldId};
+use sunrise_plugin_sdk::inventory::{
+    ClickType, Inventory, InventoryAction, InventoryHolder, InventoryKind, InventorySection,
+};
+use sunrise_plugin_sdk::item::{ItemStack, MaterialId};
 use sunrise_plugin_sdk::live_host::LiveServerHost;
 use sunrise_plugin_sdk::manager::{PluginManager, PluginState};
+use sunrise_plugin_sdk::permission::{MapPermissionProvider, Tristate};
 use sunrise_plugin_sdk::player::MockPlayer;
 use sunrise_plugin_sdk::plugin::CommandResult;
 use sunrise_plugin_sdk::prelude::*;
 use sunrise_plugin_sdk::spatial::{BlockPos, Location};
-use sunrise_plugin_sdk::world::{BlockState, MockWorld, World, WorldUuid};
+use sunrise_plugin_sdk::world::{BlockState, ContainerWorld, MockWorld, World, WorldUuid};
 
 struct TempDir {
     path: PathBuf,
@@ -511,6 +516,8 @@ struct Rig {
     data_dir: TempDir,
     player: PlayerId,
     actor: CommandActor,
+    location: Location,
+    tick_now: u64,
 }
 
 impl Rig {
@@ -542,7 +549,7 @@ impl Rig {
         let enabled = manager.enable_all(&mut host)?;
         assert_eq!(enabled, vec![PLUGIN_NAME.to_owned()]);
         let service = host.live().services().require::<CoreProtectService>()?;
-        let actor = CommandActor::player(PlayerRef::new(player, "Steve"), Some(location));
+        let actor = CommandActor::player(PlayerRef::new(player, "Steve"), Some(location.clone()));
         Ok(Self {
             host,
             manager,
@@ -550,19 +557,61 @@ impl Rig {
             data_dir,
             player,
             actor,
+            location,
+            tick_now: 0,
         })
     }
 
+    fn add_player(&mut self, id: PlayerId, name: &str, op: bool) -> CommandActor {
+        let location = self.location.clone();
+        let mut player = MockPlayer::new(id, name, location.clone());
+        player.set_op(op);
+        self.host.live_mut().server_mut().add_player(player);
+        CommandActor::player(PlayerRef::new(id, name), Some(location))
+    }
+
+    fn allow_only(&mut self, player: PlayerId, nodes: &[&str]) {
+        let mut permissions = MapPermissionProvider::new();
+        for node in nodes {
+            permissions.set(player, *node, Tristate::True);
+        }
+        self.host
+            .live_mut()
+            .server_mut()
+            .set_permission_provider(Box::new(permissions));
+    }
+
+    fn tick(&mut self) {
+        self.tick_now += 1;
+        self.host.live_mut().advance_folia(1);
+        let now = self.tick_now;
+        self.host.live_mut().tick_scheduler(now);
+    }
+
     fn dispatch(&mut self, line: &str) -> SdkResult<(CommandResult, Vec<String>)> {
+        let actor = self.actor.clone();
+        self.dispatch_as(&actor, line)
+    }
+
+    fn dispatch_as(
+        &mut self,
+        actor: &CommandActor,
+        line: &str,
+    ) -> SdkResult<(CommandResult, Vec<String>)> {
         let dispatcher = std::mem::take(CommandHost::commands_mut(&mut self.host));
         let mut sink = VecMessageSink::new();
-        let result = dispatcher.dispatch(&self.actor, &mut self.host, line, &mut sink);
+        let result = dispatcher.dispatch(actor, &mut self.host, line, &mut sink);
         *CommandHost::commands_mut(&mut self.host) = dispatcher;
         result.map(|result| (result, sink.messages().to_vec()))
     }
 
     fn run_ok(&mut self, line: &str) -> Vec<String> {
-        let (result, messages) = self.dispatch(line).expect("dispatch command");
+        let actor = self.actor.clone();
+        self.run_ok_as(&actor, line)
+    }
+
+    fn run_ok_as(&mut self, actor: &CommandActor, line: &str) -> Vec<String> {
+        let (result, messages) = self.dispatch_as(actor, line).expect("dispatch command");
         assert!(
             !matches!(result, CommandResult::Denied(_)),
             "{line} denied: {result:?}"
@@ -590,14 +639,30 @@ impl Rig {
         state
     }
 
+    fn set_container(&mut self, world: &WorldId, pos: BlockPos, inventory: Inventory) {
+        let wrote = ServerContext::with_container_world(&mut self.host, world, &mut |live| {
+            live.with_container(pos, &mut |container| *container = inventory.clone());
+        });
+        assert!(wrote, "container world missing: {}", world.key());
+    }
+
     fn place_block(&mut self, world: &WorldId, pos: BlockPos) -> SdkResult<()> {
+        self.place_block_for(self.player, world, pos)
+    }
+
+    fn place_block_for(
+        &mut self,
+        player: PlayerId,
+        world: &WorldId,
+        pos: BlockPos,
+    ) -> SdkResult<()> {
         self.set_block(world, pos, stone_state());
         let mut event = BlockPlaceEvent {
             pos,
             world: world.clone(),
             block: stone_state(),
             replaced_state: air(),
-            player: self.player,
+            player,
             hand: EquipmentSlot::Hand,
             cancelled: false,
         };
@@ -1102,6 +1167,348 @@ fn world_uuid_mismatch_rejects_rollback_with_zero_writes() -> SdkResult<()> {
         "UUID mismatch left an orphaned rollback ledger row"
     );
 
+    rig.disable_all()
+}
+
+fn rolled_back_count(rig: &mut Rig, world: &WorldId, positions: &[BlockPos]) -> usize {
+    positions
+        .iter()
+        .filter(|pos| rig.block(world, **pos).material == MaterialId::AIR)
+        .count()
+}
+
+#[test]
+fn multi_tick_deferred_rollback_and_cancel() -> SdkResult<()> {
+    let world = WorldId::new("overworld")?;
+    let mut rig = Rig::boot(
+        "deferred-rollback",
+        TestHost::plain(),
+        vec![WorldSpec::new(world.clone())],
+    )?;
+    {
+        let handle = rig.service.config_handle();
+        let mut config = handle.write().expect("config lock");
+        config.rollback_blocks_per_tick = 1;
+    }
+
+    let positions: Vec<BlockPos> = (0..4)
+        .map(|offset| BlockPos::new(28 + offset, 64, 30))
+        .collect();
+    for pos in &positions {
+        rig.place_block(&world, *pos)?;
+    }
+    rig.flush();
+    assert_eq!(
+        rolled_back_count(&mut rig, &world, &positions),
+        0,
+        "blocks should start placed"
+    );
+
+    rig.run_ok("/co rollback r:#global");
+    let mut seen = vec![rolled_back_count(&mut rig, &world, &positions)];
+    assert!(
+        seen[0] < positions.len(),
+        "rollback finished all rows in one call; expected deferred multi-tick execution: {seen:?}"
+    );
+    for _ in 0..16 {
+        if seen.last() == Some(&positions.len()) {
+            break;
+        }
+        rig.tick();
+        seen.push(rolled_back_count(&mut rig, &world, &positions));
+    }
+    assert_eq!(
+        seen.last().copied(),
+        Some(positions.len()),
+        "deferred rollback did not finish across ticks: {seen:?}"
+    );
+    for expected in 1..positions.len() {
+        assert!(
+            seen.contains(&expected),
+            "rollback skipped tick-by-tick progress at {expected}: {seen:?}"
+        );
+    }
+    rig.disable_all()?;
+
+    let world = WorldId::new("overworld")?;
+    let mut rig = Rig::boot(
+        "deferred-cancel",
+        TestHost::plain(),
+        vec![WorldSpec::new(world.clone())],
+    )?;
+    {
+        let handle = rig.service.config_handle();
+        let mut config = handle.write().expect("config lock");
+        config.rollback_blocks_per_tick = 1;
+    }
+    let positions: Vec<BlockPos> = (0..6)
+        .map(|offset| BlockPos::new(28 + offset, 64, 30))
+        .collect();
+    for pos in &positions {
+        rig.place_block(&world, *pos)?;
+    }
+    rig.flush();
+
+    rig.run_ok("/co rollback r:#global");
+    let mut before = rolled_back_count(&mut rig, &world, &positions);
+    for _ in 0..4 {
+        if before > 0 {
+            break;
+        }
+        rig.tick();
+        before = rolled_back_count(&mut rig, &world, &positions);
+    }
+    assert!(
+        before > 0 && before < positions.len(),
+        "expected an active multi-tick job after one tick, applied {before} of {}",
+        positions.len()
+    );
+
+    let messages = rig.run_ok("/co cancel");
+    assert!(
+        messages
+            .iter()
+            .any(|line| line.to_ascii_lowercase().contains("cancel")),
+        "cancel reply did not mention cancelling: {messages:?}"
+    );
+    for _ in 0..8 {
+        rig.tick();
+    }
+    let after = rolled_back_count(&mut rig, &world, &positions);
+    assert_eq!(
+        after, before,
+        "/co cancel did not stop the active rollback job"
+    );
+    rig.disable_all()
+}
+
+#[test]
+fn caller_scoped_undo_and_apply_permissions() -> SdkResult<()> {
+    let world = WorldId::new("overworld")?;
+    let mut rig = Rig::boot(
+        "caller-scoped",
+        TestHost::plain(),
+        vec![WorldSpec::new(world.clone())],
+    )?;
+    let alex_id = PlayerId::new(0x5eed_0000_0000_0002);
+    let alex = rig.add_player(alex_id, "Alex", true);
+
+    let steve_pos = BlockPos::new(26, 64, 26);
+    let alex_pos = BlockPos::new(27, 64, 26);
+    rig.place_block_for(rig.player, &world, steve_pos)?;
+    rig.place_block_for(alex_id, &world, alex_pos)?;
+    rig.flush();
+
+    rig.run_ok("/co rollback u:Steve r:#global");
+    assert_eq!(rig.block(&world, steve_pos).material, MaterialId::AIR);
+    assert_eq!(rig.block(&world, alex_pos).material, stone());
+
+    rig.run_ok_as(&alex, "/co rollback u:Alex r:#global");
+    assert_eq!(rig.block(&world, alex_pos).material, MaterialId::AIR);
+
+    rig.run_ok("/co undo");
+    assert_eq!(
+        rig.block(&world, steve_pos).material,
+        stone(),
+        "/co undo did not target Steve's own rollback"
+    );
+    assert_eq!(
+        rig.block(&world, alex_pos).material,
+        MaterialId::AIR,
+        "Steve's /co undo reverted Alex's rollback instead of his own"
+    );
+    rig.run_ok_as(&alex, "/co undo");
+    assert_eq!(rig.block(&world, alex_pos).material, stone());
+    rig.disable_all()?;
+
+    let world = WorldId::new("overworld")?;
+    let mut rig = Rig::boot(
+        "apply-rollback-permission",
+        TestHost::plain(),
+        vec![WorldSpec::new(world.clone())],
+    )?;
+    let alex_id = PlayerId::new(0x5eed_0000_0000_0003);
+    let alex = rig.add_player(alex_id, "Alex", false);
+    rig.allow_only(alex_id, &["coreprotect.rollback"]);
+
+    let pos = BlockPos::new(26, 64, 26);
+    rig.place_block(&world, pos)?;
+    rig.flush();
+    assert_eq!(rig.block(&world, pos).material, stone());
+
+    rig.run_ok_as(&alex, "/co rollback r:#global #preview");
+    assert_eq!(
+        rig.block(&world, pos).material,
+        stone(),
+        "preview must not write before /co apply"
+    );
+    rig.run_ok_as(&alex, "/co apply");
+    assert_eq!(
+        rig.block(&world, pos).material,
+        MaterialId::AIR,
+        "rollback-only moderator could not apply their rollback preview"
+    );
+    rig.disable_all()
+}
+
+#[test]
+fn java_coreprotect_db_import_command() -> SdkResult<()> {
+    let world = WorldId::new("overworld")?;
+    let mut rig = Rig::boot(
+        "java-import",
+        TestHost::plain(),
+        vec![WorldSpec::new(world)],
+    )?;
+    let java_path = rig.data_dir.path().join("java-coreprotect.db");
+    {
+        let connection = rusqlite::Connection::open(&java_path).expect("create java db");
+        connection
+            .execute_batch(
+                "CREATE TABLE co_world (id INTEGER PRIMARY KEY, world TEXT);
+                 CREATE TABLE co_user (id INTEGER PRIMARY KEY, user TEXT, uuid TEXT);
+                 CREATE TABLE co_material_map (id INTEGER PRIMARY KEY, material TEXT);
+                 CREATE TABLE co_block (
+                     row INTEGER PRIMARY KEY, time INTEGER, user INTEGER, wid INTEGER,
+                     x INTEGER, y INTEGER, z INTEGER, type INTEGER, data INTEGER,
+                     meta BLOB, blockdata BLOB, action INTEGER, rolled_back INTEGER
+                 );
+                 CREATE TABLE co_container (
+                     row INTEGER PRIMARY KEY, time INTEGER, user INTEGER, wid INTEGER,
+                     x INTEGER, y INTEGER, z INTEGER, type INTEGER, data INTEGER,
+                     amount INTEGER, metadata BLOB, action INTEGER, rolled_back INTEGER
+                 );
+                 INSERT INTO co_world (id, world) VALUES (1, 'minecraft:overworld');
+                 INSERT INTO co_user (id, user, uuid) VALUES (1, 'Alice', NULL);
+                 INSERT INTO co_material_map (id, material) VALUES
+                     (1, 'minecraft:stone'), (2, 'minecraft:dirt');
+                 INSERT INTO co_block
+                     (row, time, user, wid, x, y, z, type, data, meta, blockdata, action, rolled_back)
+                 VALUES
+                     (1, 1700000000, 1, 1, 12, 64, 24, 1, 0, NULL, NULL, 0, 0),
+                     (2, 1700000001, 1, 1, 12, 64, 24, 2, 0, NULL, NULL, 1, 0);",
+            )
+            .expect("populate java db");
+    }
+
+    let messages = rig.run_ok(&format!("/co import {}", java_path.display()));
+    assert!(
+        messages
+            .iter()
+            .any(|line| line.to_ascii_lowercase().contains("import")),
+        "{messages:?}"
+    );
+    let lookup = rig.run_ok("/co lookup r:#global");
+    let output = lookup.join("\n");
+    assert!(
+        !output.contains("No rows matched") && output.to_ascii_lowercase().contains("stone"),
+        "imported block was not queryable through /co lookup: {lookup:?}"
+    );
+    let count = rig.run_ok("/co lookup r:#global #count");
+    assert!(
+        count
+            .iter()
+            .any(|line| line.contains("2 block rows matched")),
+        "unexpected imported row count: {count:?}"
+    );
+    rig.disable_all()
+}
+
+#[test]
+fn persistent_world_uuid_blocks_non_block_rollbacks() -> SdkResult<()> {
+    let world = WorldId::new("minecraft:overworld")?;
+    let original = WorldUuid::new(0x1111_2222_3333_4444);
+    let replacement = WorldUuid::new(0x9999_aaaa_bbbb_cccc);
+    let mut rig = Rig::boot(
+        "uuid-non-block",
+        TestHost::with_capabilities(false),
+        vec![WorldSpec::with_uuid(world.clone(), original)],
+    )?;
+
+    let chest_pos = BlockPos::new(24, 64, 24);
+    rig.set_container(&world, chest_pos, Inventory::new(InventoryKind::Chest(3)));
+    let stone = stone();
+    let mut click = InventoryClickEvent {
+        player: rig.player,
+        inventory_id: InventoryId::new(1),
+        inventory_kind: InventoryKind::Chest(3),
+        holder: Some(InventoryHolder::Block {
+            world: world.clone(),
+            pos: chest_pos,
+        }),
+        title: None,
+        clicked_section: Some(InventorySection::Top),
+        slot: 0,
+        raw_slot: 0,
+        click: ClickType::Left,
+        action: InventoryAction::PlaceOne,
+        current_item: Some(ItemStack::new(stone.clone(), 1)?),
+        cursor: Some(ItemStack::new(stone, 1)?),
+        hotbar_button: None,
+        cancelled: false,
+    };
+    dispatch_event(&mut rig.host, &mut click)?;
+    rig.flush();
+
+    let database = rig.service.database().to_path_buf();
+    let expected_uuid = original.to_string();
+    {
+        let connection = rusqlite::Connection::open(&database).expect("open database");
+        let stored: Option<String> = connection
+            .query_row(
+                "SELECT world_uuid FROM worlds WHERE name = ?1",
+                ["minecraft:overworld"],
+                |row| row.get(0),
+            )
+            .expect("read persisted world uuid");
+        assert_eq!(
+            stored,
+            Some(expected_uuid),
+            "WorldUuid was not persisted in SQLite"
+        );
+        let containers: i64 = connection
+            .query_row("SELECT COUNT(*) FROM container_logs", [], |row| row.get(0))
+            .expect("count container logs");
+        assert!(containers >= 1, "container click was not logged");
+    }
+
+    let mut replacement_world = MockWorld::new(world.clone()).with_uuid(replacement);
+    replacement_world.load_chunk(chest_pos.chunk_pos());
+    rig.host
+        .live_mut()
+        .server_mut()
+        .add_world(replacement_world);
+
+    let (result, messages) = rig.dispatch("/co rollback r:#global")?;
+    assert!(
+        matches!(result, CommandResult::Error(_)),
+        "expected WorldUuid mismatch rejection for container rollback, got {result:?} {messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|line| line.to_ascii_lowercase().contains("uuid")),
+        "{messages:?}"
+    );
+    let connection = rusqlite::Connection::open(&database).expect("open database");
+    let flagged: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM container_logs WHERE rolled_back <> 0",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count flagged container logs");
+    assert_eq!(
+        flagged, 0,
+        "mismatched-world container rollback flagged ledger rows"
+    );
+    drop(connection);
+    assert!(
+        rig.service
+            .last_rollback()
+            .expect("read last rollback")
+            .is_none(),
+        "UUID mismatch left an orphaned rollback ledger row"
+    );
     rig.disable_all()
 }
 

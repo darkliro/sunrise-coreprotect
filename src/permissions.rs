@@ -148,6 +148,16 @@ fn resolve_node(table: &PermissionTable, node: Node, base: u8) -> u8 {
     }
 }
 
+/// The single node `/co apply` requires for a pending preview: a restore preview needs only
+/// `restore`, a rollback preview only `rollback`.
+pub fn preview_node(restore: bool) -> Node {
+    if restore {
+        Node::Restore
+    } else {
+        Node::Rollback
+    }
+}
+
 /// Whether a player at `staff` level may use `node`.
 ///
 /// This is the command-layer rule shared with the plugin channel: an explicit host grant wins;
@@ -614,5 +624,10 @@ mod tests {
         assert_eq!(Family::Username.keyword(), "username");
         assert_eq!(Family::Kill.keyword(), "kill");
         assert_eq!(Family::Spawn.keyword(), "spawn");
+    }
+    #[test]
+    fn apply_preview_requires_only_its_own_direction_node() {
+        assert_eq!(preview_node(false), Node::Rollback);
+        assert_eq!(preview_node(true), Node::Restore);
     }
 }

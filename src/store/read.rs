@@ -141,7 +141,7 @@ impl SqliteStore {
                 pos.x,
                 pos.y,
                 pos.z,
-                i64::from(limit.clamp(1, 1_000)),
+                i64::from(limit.max(1)),
                 i64::from(offset),
             ],
             read_block,
@@ -221,7 +221,7 @@ impl SqliteStore {
                 pos.x,
                 pos.y,
                 pos.z,
-                i64::from(limit.clamp(1, 1_000)),
+                i64::from(limit.max(1)),
                 i64::from(offset),
             ],
             read_container,
@@ -296,7 +296,7 @@ impl SqliteStore {
                 pos.x,
                 pos.y,
                 pos.z,
-                i64::from(limit.clamp(1, 1_000)),
+                i64::from(limit.max(1)),
                 i64::from(offset),
             ],
             read_entity,
@@ -328,7 +328,7 @@ impl SqliteStore {
                 pos.x,
                 pos.y,
                 pos.z,
-                i64::from(limit.clamp(1, 1_000)),
+                i64::from(limit.max(1)),
                 i64::from(offset),
             ],
             read_message,
@@ -360,7 +360,7 @@ impl SqliteStore {
                 pos.x,
                 pos.y,
                 pos.z,
-                i64::from(limit.clamp(1, 1_000)),
+                i64::from(limit.max(1)),
                 i64::from(offset),
             ],
             read_item,
@@ -565,7 +565,7 @@ fn container_query_sql(
     } else {
         conditions.join(" AND ")
     };
-    params.push(Value::Integer(i64::from(limit.clamp(1, 1_000))));
+    params.push(Value::Integer(i64::from(limit.max(1))));
     params.push(Value::Integer(i64::from(offset)));
     let sql = format!(
         "{CONTAINER_SELECT}{CONTAINER_FROM} WHERE {where_clause} \
@@ -671,7 +671,7 @@ fn entity_query_sql(filter: &Filter, world: &str, limit: u32, offset: u32) -> (S
     } else {
         conditions.join(" AND ")
     };
-    params.push(Value::Integer(i64::from(limit.clamp(1, 1_000))));
+    params.push(Value::Integer(i64::from(limit.max(1))));
     params.push(Value::Integer(i64::from(offset)));
     let sql = format!(
         "{ENTITY_SELECT}{ENTITY_FROM} WHERE {where_clause} \
