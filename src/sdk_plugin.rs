@@ -980,13 +980,17 @@ fn apply_blocks(
             None => by_world.push((row.world.clone(), vec![row.clone()])),
         }
     }
+    for (world, _) in &by_world {
+        if let Some(world_id) = world_id(world) {
+            service.check_world_uuid(server, &world_id)?;
+        }
+    }
     let batch_owner = service.batch_owner();
     let config = service.config();
     for (world, group) in by_world {
         let Some(world_id) = world_id(&world) else {
             continue;
         };
-        service.check_world_uuid(server, &world_id)?;
         let budget = rollback_budget(&config, &world);
         let mut plan = RollbackPlan::from_rows(&group, direction);
         while !plan.is_empty() {

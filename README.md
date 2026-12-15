@@ -19,7 +19,7 @@ give you:
 | What you get | Why it matters |
 |---|---|
 | **Zero-GC Rust SQLite logging** | The tick loop only enqueues events into a bounded queue; one Rust worker batches writes into WAL SQLite transactions. A full queue drops and counts events instead of stalling the server. |
-| **`BatchHost` tick-budgeted mass rollbacks** | Rollbacks stage changes into host-managed chunk batches sized by `rollback_blocks_per_tick` (honouring per-world `[coreprotect.worlds."<dimension id>"]` overrides) and flush atomically against the live world with no tick freezes. Any host batch veto or error aborts the rollback with zero writes instead of falling back to direct writes; hosts without `BatchHost` fall back to direct world writes. Batches are owner-scoped and revoked in `on_disable`. |
+| **Chunked `BatchHost` batches sized by `rollback_blocks_per_tick` (including per-world overrides)** | Rollbacks stage changes into host-managed chunk batches and flush atomically against the live world. Any host batch veto or open/stage/flush error aborts the failing batch with zero writes in that batch and propagates the error (never silently falling back to direct writes); hosts without `BatchHost` fall back to direct world writes. Batches are owner-scoped and revoked in `on_disable`. |
 | **`EffectHost` bounded feedback** | Inspector and rollback acknowledgements emit particles and sounds through the host's per-plugin `PacketBudget`, so feedback stays bounded and can never flood clients. `on_disable` drops the `EffectOwner` and the SDK manager cleans up pending effects. Hosts without `EffectHost` still get full command feedback. |
 | **`WorldUuid` multi-world safety** | Worlds are identified by UUID as well as id, so a renamed or reloaded world cannot redirect a rollback into the wrong dimension: a rollback whose world's resolved `WorldUuid` no longer matches the UUID recorded for it is rejected with a clear error. Multi-world rollbacks stay isolated per world. |
 | **`on_disable` zero-leak reload** | Disable stops the worker, unregisters every service, command and listener, revokes owned batches, drops the `EffectOwner` (the SDK manager cleans up pending effects), and releases owned generations and world mappings. Re-enabling starts a fresh generation with zero leaked state. |
@@ -158,7 +158,8 @@ path is absent, so an upgrade keeps its existing configuration and history.
   drain it on `rollback_blocks_per_tick`, or on the matching
   `[coreprotect.worlds."<dimension id>"]` override when configured. On hosts with `BatchHost`,
   each batch is staged and flushed through the host batch seam; a host veto or open/stage/flush
-  error aborts the rollback with zero writes instead of falling back to direct writes. A rollback
+  error aborts the failing batch with zero writes in that batch and propagates the error (never
+  silently falling back to direct writes). A rollback
   into a world whose resolved `WorldUuid` no longer matches the UUID recorded for it is rejected
   before any write. Otherwise the same plan writes through `ServerContext::with_world`. Each
   applied row is mirrored into its `*_rolled_back` table, which is what `/co undo` replays.
