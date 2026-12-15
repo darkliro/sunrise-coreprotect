@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sunrise_coreprotect::sdk_plugin::{CoreProtectPlugin, CoreProtectService, PLUGIN_NAME};
+use sunrise_coreprotect::store::RollbackState;
 use sunrise_plugin_sdk::actor::{CommandActor, VecMessageSink};
 use sunrise_plugin_sdk::batch::ReferenceBatchHost;
 use sunrise_plugin_sdk::capabilities::{BatchOwner, HostTeardownToken};
@@ -96,6 +97,7 @@ struct SpyBatchHost {
     inner: ReferenceBatchHost,
     stats: Arc<Mutex<BatchStats>>,
     fail_flush: bool,
+    fail_flush_on: Option<usize>,
 }
 
 impl SpyBatchHost {
@@ -104,6 +106,7 @@ impl SpyBatchHost {
             inner: ReferenceBatchHost::new(),
             stats,
             fail_flush: false,
+            fail_flush_on: None,
         }
     }
 
@@ -137,8 +140,12 @@ impl BatchHost for SpyBatchHost {
         owner: &BatchOwner,
         batch: Box<dyn BatchHandle>,
     ) -> SdkResult<BatchReport> {
-        self.stats.lock().unwrap().flushes += 1;
-        if self.fail_flush {
+        let flush = {
+            let mut stats = self.stats.lock().unwrap();
+            stats.flushes += 1;
+            stats.flushes
+        };
+        if self.fail_flush || self.fail_flush_on == Some(flush) {
             drop(batch);
             return Err(SdkError::PluginError(
                 "injected BatchHost flush veto".to_owned(),
@@ -213,6 +220,13 @@ impl TestHost {
         match &mut self.backend {
             Backend::Plain(_) => panic!("plain host has no BatchHost"),
             Backend::Capable { batch, .. } => batch.fail_flush = fail,
+        }
+    }
+
+    fn set_batch_fail_flush_on(&mut self, flush: Option<usize>) {
+        match &mut self.backend {
+            Backend::Plain(_) => panic!("plain host has no BatchHost"),
+            Backend::Capable { batch, .. } => batch.fail_flush_on = flush,
         }
     }
 
@@ -779,6 +793,90 @@ fn batch_host_flush_error_aborts_rollback_without_direct_fallback() -> SdkResult
         stone(),
         "BatchHost failure fell back to apply_direct and mutated the world"
     );
+    assert!(
+        rig.service
+            .last_rollback()
+            .expect("read last rollback")
+            .is_none(),
+        "failed first flush left an orphaned rollback ledger row"
+    );
+
+    rig.disable_all()
+}
+
+#[test]
+fn partial_multi_batch_rollback_failure_keeps_ledger_consistent() -> SdkResult<()> {
+    let world = WorldId::new("overworld")?;
+    let mut rig = Rig::boot(
+        "batch-partial-veto",
+        TestHost::with_capabilities(false),
+        vec![WorldSpec::new(world.clone())],
+    )?;
+
+    let first = BlockPos::new(2, 64, 2);
+    let second = BlockPos::new(18, 64, 2);
+    rig.place_block(&world, first)?;
+    rig.place_block(&world, second)?;
+    rig.flush();
+    assert_eq!(rig.block(&world, first).material, stone());
+    assert_eq!(rig.block(&world, second).material, stone());
+
+    {
+        let handle = rig.service.config_handle();
+        let mut config = handle.write().expect("config lock");
+        config.rollback_blocks_per_tick = 1;
+    }
+    rig.host.set_batch_fail_flush_on(Some(2));
+
+    let (result, messages) = rig.dispatch("/co rollback r:#global")?;
+    assert!(
+        matches!(result, CommandResult::Error(_)),
+        "expected rollback error, got {result:?} {messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|line| line.contains("injected BatchHost flush veto")),
+        "{messages:?}"
+    );
+    let stats = rig.host.batch_stats();
+    assert_eq!(stats.flushes, 2, "{stats:?}");
+    assert_eq!(rig.block(&world, first).material, MaterialId::AIR);
+    assert_eq!(rig.block(&world, second).material, stone());
+
+    let database = rig.service.database().to_path_buf();
+    let connection = rusqlite::Connection::open(&database).expect("open database");
+    let flag_at = |pos: BlockPos| -> i64 {
+        connection
+            .query_row(
+                "SELECT rolled_back FROM block_logs \
+                 WHERE x = ?1 AND y = ?2 AND z = ?3 ORDER BY id DESC LIMIT 1",
+                rusqlite::params![pos.x, pos.y, pos.z],
+                |row| row.get(0),
+            )
+            .expect("read block ledger flag")
+    };
+    assert_eq!(flag_at(first), RollbackState::RolledBack.code());
+    assert_eq!(flag_at(second), RollbackState::Live.code());
+    drop(connection);
+
+    let info = rig
+        .service
+        .last_rollback()
+        .expect("read last rollback")
+        .expect("partial rollback stays undoable");
+    assert_eq!(info.rows, 1);
+
+    rig.host.set_batch_fail_flush_on(None);
+    rig.run_ok("/co undo");
+    assert_eq!(rig.block(&world, first).material, stone());
+    assert_eq!(rig.block(&world, second).material, stone());
+    assert!(
+        rig.service
+            .last_rollback()
+            .expect("read last rollback")
+            .is_none()
+    );
 
     rig.disable_all()
 }
@@ -995,6 +1093,13 @@ fn world_uuid_mismatch_rejects_rollback_with_zero_writes() -> SdkResult<()> {
         (stats.opens, stats.sets, stats.flushes),
         (0, 0, 0),
         "mismatched rollback reached BatchHost: {stats:?}"
+    );
+    assert!(
+        rig.service
+            .last_rollback()
+            .expect("read last rollback")
+            .is_none(),
+        "UUID mismatch left an orphaned rollback ledger row"
     );
 
     rig.disable_all()

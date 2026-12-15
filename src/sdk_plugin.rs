@@ -751,12 +751,36 @@ impl CoreProtectService {
         let rollback_id = self
             .with_pipeline(|pipeline| pipeline.begin_rollback(user.to_owned(), label.to_owned()))
             .map_err(|error| error.to_string())?;
-        let applied = self.apply_world(server, direction, blocks, containers, entities, items)?;
-        let counts = applied.counts(chunks(blocks));
         let state = match direction {
             Direction::Rollback => RollbackState::RolledBack,
             Direction::Restore => RollbackState::Restored,
         };
+        let applied = match self.apply_world(server, direction, blocks, containers, entities, items)
+        {
+            Ok(applied) => applied,
+            Err((blocks, error)) => {
+                if blocks.ids.is_empty() {
+                    if let Err(cleanup) =
+                        self.with_pipeline(|pipeline| pipeline.finish_undo(rollback_id))
+                    {
+                        return Err(format!(
+                            "{error}; failed to discard empty rollback row: {cleanup}"
+                        ));
+                    }
+                } else if let Err(flag_error) = self.flag(
+                    rollback_id,
+                    crate::types::Table::Block,
+                    blocks.ids.iter().copied(),
+                    state,
+                ) {
+                    return Err(format!(
+                        "{error}; failed to flag partial rollback rows: {flag_error}"
+                    ));
+                }
+                return Err(error);
+            }
+        };
+        let counts = applied.counts(chunks(blocks));
         self.flag(
             rollback_id,
             crate::types::Table::Block,
@@ -851,14 +875,16 @@ impl CoreProtectService {
         } else {
             Direction::Restore
         };
-        let applied = self.apply_world(
-            server,
-            direction,
-            &rows.blocks,
-            &rows.containers,
-            &rows.entities,
-            &rows.items,
-        )?;
+        let applied = self
+            .apply_world(
+                server,
+                direction,
+                &rows.blocks,
+                &rows.containers,
+                &rows.entities,
+                &rows.items,
+            )
+            .map_err(|(_, error)| error)?;
         let counts = applied.counts(chunks(&rows.blocks));
         // A partial world write must leave the move undoable: retrying `/co undo` is the only
         // way to finish the rows the world refused.
@@ -878,7 +904,7 @@ impl CoreProtectService {
         containers: &[ContainerRow],
         entities: &[EntityRow],
         items: &[ItemRow],
-    ) -> Result<AppliedWorld, String> {
+    ) -> Result<AppliedWorld, (AppliedIds, String)> {
         let blocks = apply_blocks(self, server, direction, blocks)?;
         Ok(AppliedWorld {
             blocks,
@@ -968,7 +994,7 @@ fn apply_blocks(
     server: &mut dyn ServerContext,
     direction: Direction,
     rows: &[BlockRow],
-) -> Result<AppliedIds, String> {
+) -> Result<AppliedIds, (AppliedIds, String)> {
     let mut applied = AppliedIds {
         attempted: rows.len(),
         ..AppliedIds::default()
@@ -981,8 +1007,10 @@ fn apply_blocks(
         }
     }
     for (world, _) in &by_world {
-        if let Some(world_id) = world_id(world) {
-            service.check_world_uuid(server, &world_id)?;
+        if let Some(world_id) = world_id(world)
+            && let Err(error) = service.check_world_uuid(server, &world_id)
+        {
+            return Err((applied, error));
         }
     }
     let batch_owner = service.batch_owner();
@@ -1015,7 +1043,9 @@ fn apply_blocks(
             if let Some(owner) = batch_owner.as_ref()
                 && server.batch_host().is_some()
             {
-                apply_batch(server, owner, &world_id, &staged, &mut applied)?;
+                if let Err(error) = apply_batch(server, owner, &world_id, &staged, &mut applied) {
+                    return Err((applied, error));
+                }
                 continue;
             }
             apply_direct(server, &world_id, &staged, &mut applied);
