@@ -6,7 +6,7 @@ license = "PolyForm-Shield-1.0.0"
 description = "CoreProtect-compatible block logging, inspection and rollback engine for Sunrise servers"
 
 [dependencies]
-sunrise-plugin-sdk = { path = "../sunrise-plugin-sdk", version = "8.0.0" }
+sunrise-plugin-sdk = { path = "../sunrise-plugin-sdk", version = "8.1.2" }
 rusqlite = { version = "0.41", default-features = false, features = ["bundled", "cache"] }
 serde = { version = "1", features = ["derive"] }
 toml = "1.1"

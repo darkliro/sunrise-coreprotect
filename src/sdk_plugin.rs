@@ -15,16 +15,22 @@ use std::time::Duration;
 use serde::Deserialize;
 use sunrise_plugin_sdk::actor::CommandActor;
 use sunrise_plugin_sdk::block_data::BlockEntityData;
+use sunrise_plugin_sdk::capabilities::{BatchHost, BatchOptions, BatchOwner, BatchRegion};
 use sunrise_plugin_sdk::command::{ArgSpec, CommandSpec};
 use sunrise_plugin_sdk::config::ConfigStore;
+use sunrise_plugin_sdk::effect::{EffectHost, EffectOwner};
 use sunrise_plugin_sdk::error::{SdkError, SdkResult};
-use sunrise_plugin_sdk::identity::WorldId as SdkWorldId;
+use sunrise_plugin_sdk::event::EventPriority;
+use sunrise_plugin_sdk::events::player::{InteractAction, PlayerInteractEvent};
+use sunrise_plugin_sdk::feedback::{Particle, Sound, SoundCategory};
+use sunrise_plugin_sdk::identity::{PlayerId, WorldId as SdkWorldId};
 use sunrise_plugin_sdk::item::{ItemStack, MaterialId};
 use sunrise_plugin_sdk::manager::{Plugin, PluginContext};
+use sunrise_plugin_sdk::pdc::NamespacedKey;
 use sunrise_plugin_sdk::plugin::{ApiVersion, CommandResult, PluginMeta};
 use sunrise_plugin_sdk::server::ServerContext;
 use sunrise_plugin_sdk::spatial::{BlockPos, Location};
-use sunrise_plugin_sdk::world::BlockState;
+use sunrise_plugin_sdk::world::{BlockState, WorldUuid};
 use sunrise_plugin_sdk::world_services::BoundingBox;
 
 use crate::blacklist::{Blacklist, BlacklistEntry};
@@ -140,6 +146,9 @@ pub struct CoreProtectService {
     started: Timestamp,
     plugin_channels: Arc<Mutex<crate::listeners::channel::PluginChannels>>,
     populated_chunks: Arc<Mutex<crate::listeners::world::PopulatedChunks>>,
+    batch_owner: Mutex<Option<BatchOwner>>,
+    effect_owner: Mutex<Option<EffectOwner>>,
+    world_uuids: Mutex<HashMap<String, WorldUuid>>,
 }
 
 /// The blacklist lookup one event resolves to, shared by the server-bus and direct funnels.
@@ -244,6 +253,103 @@ impl CoreProtectService {
             populated_chunks: Arc::new(Mutex::new(
                 crate::listeners::world::PopulatedChunks::default(),
             )),
+            batch_owner: Mutex::new(None),
+            effect_owner: Mutex::new(None),
+            world_uuids: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn set_batch_owner(&self, owner: Option<BatchOwner>) {
+        *Self::guard(&self.batch_owner) = owner;
+    }
+
+    fn batch_owner(&self) -> Option<BatchOwner> {
+        Self::guard(&self.batch_owner).clone()
+    }
+
+    fn take_batch_owner(&self) -> Option<BatchOwner> {
+        Self::guard(&self.batch_owner).take()
+    }
+
+    fn set_effect_owner(&self, owner: Option<EffectOwner>) {
+        *Self::guard(&self.effect_owner) = owner;
+    }
+
+    fn effect_owner(&self) -> Option<EffectOwner> {
+        Self::guard(&self.effect_owner).clone()
+    }
+
+    fn clear_world_uuids(&self) {
+        Self::guard(&self.world_uuids).clear();
+    }
+
+    /// The tracked UUID for `world`, once resolved from the host or its deterministic fallback.
+    pub fn world_uuid(&self, world: &str) -> Option<WorldUuid> {
+        SdkWorldId::new(world)
+            .ok()
+            .and_then(|id| Self::guard(&self.world_uuids).get(id.key()).copied())
+    }
+
+    pub fn tracked_world_uuids(&self) -> HashMap<String, WorldUuid> {
+        Self::guard(&self.world_uuids).clone()
+    }
+
+    fn resolve_world_uuid(
+        &self,
+        server: &mut dyn ServerContext,
+        world_id: &SdkWorldId,
+    ) -> WorldUuid {
+        let resolved = server
+            .chunk_world_host()
+            .and_then(|host| host.world_uuid(world_id));
+        let uuid = resolved.unwrap_or_else(|| WorldUuid::for_world_id(world_id));
+        Self::guard(&self.world_uuids).insert(world_id.key().to_owned(), uuid);
+        uuid
+    }
+
+    fn track_server_worlds(&self, server: &mut dyn ServerContext) {
+        let ids = server.world_ids();
+        for id in ids {
+            self.resolve_world_uuid(server, &id);
+        }
+    }
+
+    fn emit_feedback(
+        &self,
+        server: &mut dyn ServerContext,
+        location: Option<Location>,
+        player: Option<PlayerId>,
+        particle_key: &'static str,
+        sound_key: &'static str,
+        pitch: f32,
+    ) {
+        let Some(owner) = self.effect_owner() else {
+            return;
+        };
+        let Ok(sound) = Sound::new(
+            NamespacedKey::from_static("minecraft", sound_key),
+            SoundCategory::Master,
+            1.0,
+            pitch,
+        ) else {
+            return;
+        };
+        let particle = Particle::new(
+            NamespacedKey::from_static("minecraft", particle_key),
+            12,
+            0.25,
+            0.25,
+            0.25,
+            0.02,
+        );
+        let Some(host) = server.effect_host() else {
+            return;
+        };
+        if let Some(location) = &location {
+            let _ = EffectHost::spawn_particle(host, &owner, location, &particle);
+        }
+        if let Some(player) = player {
+            let _ = EffectHost::play_sound(host, &owner, player, &sound);
         }
     }
 
@@ -651,7 +757,34 @@ impl CoreProtectService {
             applied.items.ids.iter().copied(),
             state,
         )?;
+        self.emit_move_feedback(server, user, direction, blocks);
         Ok((rollback_id, counts))
+    }
+
+    fn emit_move_feedback(
+        &self,
+        server: &mut dyn ServerContext,
+        user: &str,
+        direction: Direction,
+        blocks: &[BlockRow],
+    ) {
+        let player = server.player_by_name(user);
+        let block_location = blocks.first().and_then(|row| {
+            SdkWorldId::new(row.world.clone()).ok().map(|world| {
+                Location::at(
+                    world,
+                    f64::from(row.pos.x) + 0.5,
+                    f64::from(row.pos.y) + 0.5,
+                    f64::from(row.pos.z) + 0.5,
+                )
+            })
+        });
+        let location = block_location.or_else(|| player.and_then(|id| player_location(server, id)));
+        let (particle, sound, pitch) = match direction {
+            Direction::Rollback => ("cloud", "entity.experience_orb.pickup", 0.8),
+            Direction::Restore => ("happy_villager", "entity.experience_orb.pickup", 1.2),
+        };
+        self.emit_feedback(server, location, player, particle, sound, pitch);
     }
 
     fn flag(
@@ -723,7 +856,7 @@ impl CoreProtectService {
         items: &[ItemRow],
     ) -> AppliedWorld {
         AppliedWorld {
-            blocks: apply_blocks(server, direction, blocks),
+            blocks: apply_blocks(self, server, direction, blocks),
             containers: apply_containers(server, direction, containers),
             entities: if self.config().rollback_entities {
                 apply_entities(server, direction, entities)
@@ -750,7 +883,54 @@ fn world_id(name: &str) -> Option<SdkWorldId> {
     SdkWorldId::new(name).ok()
 }
 
+fn player_location(server: &mut dyn ServerContext, player: PlayerId) -> Option<Location> {
+    let mut location = None;
+    server.with_player(player, &mut |view| location = Some(view.location()));
+    location
+}
+
+fn emit_inspect_hit_feedback(
+    service: &CoreProtectService,
+    event: &PlayerInteractEvent,
+    server: &mut dyn ServerContext,
+) {
+    if !matches!(
+        event.action,
+        InteractAction::LeftClickBlock | InteractAction::RightClickBlock
+    ) {
+        return;
+    }
+    let Some(clicked) = event.clicked_block else {
+        return;
+    };
+    let mut name = None;
+    server.with_player(event.player, &mut |view| {
+        name = Some(view.name().to_owned());
+    });
+    let Some(name) = name else {
+        return;
+    };
+    if !service.inspector_enabled(&name) {
+        return;
+    }
+    let location = Location::at(
+        event.world.clone(),
+        f64::from(clicked.x) + 0.5,
+        f64::from(clicked.y) + 0.5,
+        f64::from(clicked.z) + 0.5,
+    );
+    service.emit_feedback(
+        server,
+        Some(location),
+        Some(event.player),
+        "end_rod",
+        "block.note_block.pling",
+        1.1,
+    );
+}
+
 fn apply_blocks(
+    service: &CoreProtectService,
     server: &mut dyn ServerContext,
     direction: Direction,
     rows: &[BlockRow],
@@ -766,29 +946,102 @@ fn apply_blocks(
             None => by_world.push((row.world.clone(), vec![row.clone()])),
         }
     }
+    let batch_owner = service.batch_owner();
+    let budget = service.config().rollback_blocks_per_tick.max(1) as usize;
     for (world, group) in by_world {
         let Some(world_id) = world_id(&world) else {
             continue;
         };
+        service.resolve_world_uuid(server, &world_id);
         let mut plan = RollbackPlan::from_rows(&group, direction);
-        let steps = plan.take(plan.total_steps());
-        server.with_world(&world_id, &mut |world| {
-            for step in &steps {
-                let state = match step.target.as_deref() {
-                    Some(material) => match MaterialId::parse(material) {
-                        Ok(material) => BlockState::new(material),
-                        Err(_) => continue,
-                    },
-                    None => BlockState::air(),
-                };
-                let pos = BlockPos::new(step.pos.x, step.pos.y, step.pos.z);
-                if world.set_block(pos, state).is_ok() {
-                    applied.ids.push(step.record);
-                }
+        while !plan.is_empty() {
+            let steps = plan.take(budget);
+            let staged: Vec<(RecordId, BlockPos, BlockState)> = steps
+                .iter()
+                .filter_map(|step| {
+                    let state = match step.target.as_deref() {
+                        Some(material) => match MaterialId::parse(material) {
+                            Ok(material) => BlockState::new(material),
+                            Err(_) => return None,
+                        },
+                        None => BlockState::air(),
+                    };
+                    let pos = BlockPos::new(step.pos.x, step.pos.y, step.pos.z);
+                    Some((step.record, pos, state))
+                })
+                .collect();
+            if staged.is_empty() {
+                continue;
             }
-        });
+            if let Some(owner) = batch_owner.as_ref()
+                && apply_batch(server, owner, &world_id, &staged, &mut applied)
+            {
+                continue;
+            }
+            apply_direct(server, &world_id, &staged, &mut applied);
+        }
     }
     applied
+}
+
+fn apply_batch(
+    server: &mut dyn ServerContext,
+    owner: &BatchOwner,
+    world_id: &SdkWorldId,
+    staged: &[(RecordId, BlockPos, BlockState)],
+    applied: &mut AppliedIds,
+) -> bool {
+    let Some(first) = staged.first() else {
+        return true;
+    };
+    let mut min = first.1;
+    let mut max = first.1;
+    for (_, pos, _) in staged {
+        min.x = min.x.min(pos.x);
+        min.y = min.y.min(pos.y);
+        min.z = min.z.min(pos.z);
+        max.x = max.x.max(pos.x);
+        max.y = max.y.max(pos.y);
+        max.z = max.z.max(pos.z);
+    }
+    let Ok(region) = BatchRegion::new(world_id.clone(), min, max) else {
+        return false;
+    };
+    let Some(host) = server.batch_host() else {
+        return false;
+    };
+    let mut options = BatchOptions::default();
+    options.max_entries = Some(staged.len());
+    let Ok(mut batch) = BatchHost::open_batch(host, owner, region, options) else {
+        return false;
+    };
+    for (_, pos, state) in staged {
+        if batch.set_block(*pos, state.clone()).is_err() {
+            return false;
+        }
+    }
+    if BatchHost::flush_batch(host, owner, batch).is_err() {
+        return false;
+    }
+    for (record, _, _) in staged {
+        applied.ids.push(*record);
+    }
+    true
+}
+
+fn apply_direct(
+    server: &mut dyn ServerContext,
+    world_id: &SdkWorldId,
+    staged: &[(RecordId, BlockPos, BlockState)],
+    applied: &mut AppliedIds,
+) {
+    server.with_world(world_id, &mut |world| {
+        for (record, pos, state) in staged {
+            if world.set_block(*pos, state.clone()).is_ok() {
+                applied.ids.push(*record);
+            }
+        }
+    });
 }
 
 /// Rebuild an item stack, carrying `item_nbt` back into the SDK's component map.
@@ -1186,15 +1439,35 @@ impl Plugin for CoreProtectPlugin {
             .blacklist
             .write()
             .unwrap_or_else(PoisonError::into_inner) = blacklist;
+        let has_batch_host = ctx.server().batch_host().is_some();
+        if has_batch_host {
+            service.set_batch_owner(Some(ctx.batch_owner()));
+        }
+        let has_effect_host = ctx.server().effect_host().is_some();
+        if has_effect_host {
+            service.set_effect_owner(Some(ctx.effect_owner()));
+        }
+        service.track_server_worlds(ctx.server());
         ctx.register_service(Arc::clone(&service))?;
         crate::commands::register(ctx, Arc::clone(&service))?;
         crate::listeners::register_listeners(ctx, Arc::clone(&service))?;
+        let hit_service = Arc::clone(&service);
+        ctx.subscribe::<PlayerInteractEvent>(EventPriority::Monitor, move |event, server| {
+            emit_inspect_hit_feedback(&hit_service, event, server);
+        });
         self.service = Some(service);
         Ok(())
     }
 
-    fn on_disable(&mut self, _ctx: &mut PluginContext<'_>) -> SdkResult<()> {
+    fn on_disable(&mut self, ctx: &mut PluginContext<'_>) -> SdkResult<()> {
         if let Some(service) = self.service.take() {
+            if let Some(owner) = service.take_batch_owner()
+                && let Some(host) = ctx.server().batch_host()
+            {
+                let _ = BatchHost::revoke_batches(host, &owner);
+            }
+            service.set_effect_owner(None);
+            service.clear_world_uuids();
             service.shutdown();
         }
         Ok(())
@@ -1273,7 +1546,29 @@ pub fn command_handler(
         + Sync,
 > {
     Box::new(move |context, server, sink| {
-        crate::commands::dispatch(&service, context.actor, context.args, server, sink)
+        let actor_name = context.actor.name().to_owned();
+        let player = context.actor.player_id();
+        let actor_location = context.actor.location().cloned();
+        let was_inspecting = service.inspector_enabled(&actor_name);
+        let result = crate::commands::dispatch(&service, context.actor, context.args, server, sink);
+        if context.actor.is_console() {
+            return result;
+        }
+        let inspecting = service.inspector_enabled(&actor_name);
+        if inspecting != was_inspecting {
+            let location =
+                actor_location.or_else(|| player.and_then(|id| player_location(server, id)));
+            let pitch = if inspecting { 1.2 } else { 0.9 };
+            service.emit_feedback(
+                server,
+                location,
+                player,
+                "happy_villager",
+                "entity.experience_orb.pickup",
+                pitch,
+            );
+        }
+        result
     })
 }
 
