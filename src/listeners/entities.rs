@@ -20,6 +20,9 @@ use crate::config::CoreProtectConfig;
 use crate::pipeline::LogPipeline;
 use crate::types::{Action, BlockRecord, EntityRecord, ItemRecord, LogEvent, Position};
 
+/// Prefix marking an `entity_nbt` value that carries only the entity's UUID.
+pub(crate) const ENTITY_UUID_PREFIX: &str = "uuid:";
+
 /// Who caused a damage event, resolved at death time so the kill row names the actor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Killer {
@@ -162,10 +165,10 @@ pub(crate) fn register(
                     return;
                 }
                 let snapshot = entity_snapshot(server, event.entity_id);
-                let pos = snapshot
-                    .as_ref()
-                    .map(|(_, _, pos, _)| *pos)
-                    .unwrap_or_else(|| location_position(&event.location));
+                let (pos, data) = match snapshot {
+                    Some((_, _, pos, data)) => (pos, data),
+                    None => (location_position(&event.location), None),
+                };
                 let mut record = EntityRecord::new(
                     "#spawn",
                     event.location.world.key().to_owned(),
@@ -173,9 +176,7 @@ pub(crate) fn register(
                     Action::EntitySpawn,
                     event.entity_type.to_string(),
                 );
-                record.entity_nbt = snapshot
-                    .as_ref()
-                    .and_then(|(_, _, _, data)| data.as_deref().map(hex));
+                record.entity_nbt = entity_nbt(server, event.entity_id, data);
                 log(server, &pipeline, LogEvent::Entity(record));
             },
         );
@@ -245,7 +246,7 @@ pub(crate) fn register(
                 };
                 let user = killer_name(server, killer);
                 let mut record = EntityRecord::new(user, world, pos, Action::EntityKill, kind);
-                record.entity_nbt = data.as_deref().map(hex);
+                record.entity_nbt = entity_nbt(server, event.entity_id, data);
                 log(server, &pipeline, LogEvent::Entity(record));
             },
         );
@@ -337,7 +338,7 @@ pub(crate) fn register(
                     .unwrap_or_else(|| "#entity".to_owned());
                 let mut record =
                     EntityRecord::new(user, world.key().to_owned(), pos, Action::EntitySpawn, kind);
-                record.entity_nbt = data.as_deref().map(hex);
+                record.entity_nbt = entity_nbt(server, event.entity_id, data);
                 log(server, &pipeline, LogEvent::Entity(record));
             },
         );
@@ -400,6 +401,29 @@ pub(crate) fn register(
             },
         );
     }
+}
+
+/// Encode host-native persistent data verbatim, falling back to the live entity UUID.
+fn entity_nbt(
+    server: &mut dyn ServerContext,
+    id: EntityId,
+    data: Option<Vec<u8>>,
+) -> Option<String> {
+    if let Some(data) = data {
+        return Some(hex(&data));
+    }
+    let mut uuid = None;
+    for world_id in server.world_ids() {
+        server.with_world(&world_id, &mut |world| {
+            world.with_entity(id, &mut |entity| {
+                uuid = Some(entity.entity_uuid().to_string());
+            });
+        });
+        if uuid.is_some() {
+            break;
+        }
+    }
+    uuid.map(|uuid| format!("{ENTITY_UUID_PREFIX}{uuid}"))
 }
 
 /// The world and block position of a live entity.

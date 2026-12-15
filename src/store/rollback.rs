@@ -21,6 +21,19 @@ pub struct RollbackInfo {
     pub rows: i64,
 }
 
+/// One persistent rollback job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RollbackJob {
+    pub id: RecordId,
+    pub user_id: Option<i64>,
+    pub kind: String,
+    pub status: String,
+    pub total_rows: i64,
+    pub applied_rows: i64,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
 /// The rows a move touched, joined back to their names. Blocks, containers, items and entities
 /// each carry a state a `/co undo` can put back, so those are the only row kinds returned.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -69,6 +82,7 @@ const CONTAINER_COLUMNS: &[&str] = &[
     "material_id",
     "amount",
     "item_nbt",
+    "slot",
     "rolled_back",
 ];
 const ENTITY_COLUMNS: &[&str] = &[
@@ -157,6 +171,7 @@ impl SqliteStore {
     /// The row lives until [`SqliteStore::finish_undo`] consumes it: a `rollbacks` row is only the
     /// moves a moderator can still undo.
     pub fn begin_rollback(&self, user: &str, direction: &str) -> Result<RecordId, StoreError> {
+        self.verify_lock()?;
         let user_id = self.user_id(user)?;
         self.conn.execute(
             "INSERT INTO rollbacks (timestamp, user_id, direction, rows) VALUES (?1, ?2, ?3, 0)",
@@ -205,6 +220,7 @@ impl SqliteStore {
         if ids.is_empty() {
             return Ok(0);
         }
+        self.verify_lock()?;
         let columns = spec.columns.join(", ");
         let placeholders = vec!["?"; ids.len()].join(", ");
         let flag = state.code();
@@ -347,6 +363,7 @@ impl SqliteStore {
     /// that move's state, and its own undo remains the one that clears it. The move's `rollbacks`
     /// row goes too, which makes [`SqliteStore::last_rollback`] skip it.
     pub fn finish_undo(&self, rollback_id: RecordId) -> Result<usize, StoreError> {
+        self.verify_lock()?;
         let tx = self.conn.unchecked_transaction()?;
         let direction: Option<String> = tx
             .query_row(
@@ -413,6 +430,105 @@ impl SqliteStore {
             })),
             None => Ok(None),
         }
+    }
+
+    /// The newest unfinished move initiated by `user_id`, for caller-scoped `/co undo`.
+    pub fn last_rollback_for_user(&self, user_id: i64) -> Result<Option<RollbackInfo>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT r.id, r.timestamp, u.name, r.direction, r.rows \
+             FROM rollbacks r JOIN users u ON u.id = r.user_id \
+             WHERE r.user_id = ?1 ORDER BY r.id DESC LIMIT 1",
+        )?;
+        let mut rows = statement.query(params![user_id])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(RollbackInfo {
+                id: row.get(0)?,
+                timestamp: row.get(1)?,
+                user: row.get(2)?,
+                direction: row.get(3)?,
+                rows: row.get(4)?,
+            })),
+            None => Ok(None),
+        }
+    }
+
+    /// Create a persistent job row with status `running` and zero applied rows.
+    pub fn create_rollback_job(
+        &self,
+        user_id: impl Into<Option<i64>>,
+        kind: impl AsRef<str>,
+        total_rows: i64,
+    ) -> Result<RecordId, StoreError> {
+        self.verify_lock()?;
+        let user_id: Option<i64> = user_id.into();
+        let kind: &str = kind.as_ref();
+        let now = unix_now();
+        self.conn.execute(
+            "INSERT INTO rollback_jobs \
+             (user_id, kind, status, total_rows, applied_rows, created_at, updated_at) \
+             VALUES (?1, ?2, 'running', ?3, 0, ?4, ?4)",
+            params![user_id, kind, total_rows, now],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Record how many rows a running job has applied so far.
+    pub fn update_rollback_job_progress(
+        &self,
+        job_id: RecordId,
+        applied_rows: i64,
+    ) -> Result<usize, StoreError> {
+        self.verify_lock()?;
+        Ok(self.conn.execute(
+            "UPDATE rollback_jobs SET applied_rows = ?1, updated_at = ?2 \
+             WHERE id = ?3 AND status = 'running'",
+            params![applied_rows, unix_now(), job_id],
+        )?)
+    }
+
+    /// Mark a running job completed.
+    pub fn finish_rollback_job(&self, job_id: RecordId) -> Result<usize, StoreError> {
+        self.verify_lock()?;
+        Ok(self.conn.execute(
+            "UPDATE rollback_jobs SET status = 'completed', updated_at = ?1 \
+             WHERE id = ?2 AND status = 'running'",
+            params![unix_now(), job_id],
+        )?)
+    }
+
+    /// Mark a running job cancelled.
+    pub fn cancel_rollback_job(&self, job_id: RecordId) -> Result<usize, StoreError> {
+        self.verify_lock()?;
+        Ok(self.conn.execute(
+            "UPDATE rollback_jobs SET status = 'cancelled', updated_at = ?1 \
+             WHERE id = ?2 AND status = 'running'",
+            params![unix_now(), job_id],
+        )?)
+    }
+
+    /// Every job that is neither completed, cancelled nor failed, oldest first.
+    pub fn active_rollback_jobs(&self) -> Result<Vec<RollbackJob>, StoreError> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, user_id, kind, status, total_rows, applied_rows, created_at, updated_at \
+             FROM rollback_jobs \
+             WHERE status NOT IN ('completed', 'cancelled', 'failed') \
+             ORDER BY id ASC",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut jobs = Vec::new();
+        while let Some(row) = rows.next()? {
+            jobs.push(RollbackJob {
+                id: row.get(0)?,
+                user_id: row.get(1)?,
+                kind: row.get(2)?,
+                status: row.get(3)?,
+                total_rows: row.get(4)?,
+                applied_rows: row.get(5)?,
+                created_at: row.get(6)?,
+                updated_at: row.get(7)?,
+            });
+        }
+        Ok(jobs)
     }
 }
 

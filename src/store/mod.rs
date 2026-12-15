@@ -4,6 +4,8 @@
 //! One [`SqliteStore`] lives on the pipeline's worker thread; the tick loop never touches it.
 //! The bundled `rusqlite` keeps SQLite inside this crate, away from the plugin's client graph.
 
+pub mod java_import;
+
 mod lock;
 mod migrate;
 mod read;

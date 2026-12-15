@@ -1,10 +1,19 @@
 //! Opening the database, interning names and writing batches.
 
+use std::fmt;
 use std::path::Path;
 use std::time::Duration;
 
 use rusqlite::types::Value;
-use rusqlite::{Connection, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+
+/// The result of `PRAGMA wal_checkpoint(TRUNCATE)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckpointResult {
+    pub busy: bool,
+    pub log_frames: i64,
+    pub checkpointed_frames: i64,
+}
 
 use super::super::types::{
     Action, LogEvent, MaterialId, Position, RecordId, Timestamp, UserId, WorldId,
@@ -33,6 +42,7 @@ enum Resolved {
         material: MaterialId,
         amount: i64,
         item_nbt: Option<String>,
+        slot: Option<i64>,
     },
     Entity {
         timestamp: Timestamp,
@@ -131,10 +141,18 @@ impl SqliteStore {
 
     /// Truncate the write-ahead log. The worker calls this on its maintenance timer, never the
     /// tick thread: it owns the connection.
-    pub fn checkpoint(&self) -> Result<(), StoreError> {
-        self.conn
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
-        Ok(())
+    pub fn checkpoint(&self) -> Result<CheckpointResult, StoreError> {
+        self.verify_lock()?;
+        let (busy, log_frames, checkpointed_frames): (i64, i64, i64) =
+            self.conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?;
+        Ok(CheckpointResult {
+            busy: busy != 0,
+            log_frames,
+            checkpointed_frames,
+        })
     }
 
     /// How often the worker should call [`Self::checkpoint`]; `None` when disabled.
@@ -147,7 +165,13 @@ impl SqliteStore {
     /// `/co purge #optimize` asks the worker for this once its delete transaction has committed.
     /// `VACUUM` rewrites the whole file, so it runs outside any transaction and only on demand.
     pub fn optimize(&self) -> Result<(), StoreError> {
-        self.checkpoint()?;
+        let checkpoint = self.checkpoint()?;
+        if checkpoint.busy {
+            return Err(StoreError::Busy(format!(
+                "wal checkpoint blocked ({} of {} frames)",
+                checkpoint.checkpointed_frames, checkpoint.log_frames
+            )));
+        }
         self.conn.execute_batch("VACUUM;")?;
         Ok(())
     }
@@ -233,6 +257,68 @@ impl SqliteStore {
         Ok(id)
     }
 
+    /// The persisted UUID for `world_name`, if one has been recorded.
+    pub fn world_uuid(&self, world_name: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT world_uuid FROM worlds WHERE name = ?1",
+                [world_name],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    /// Persist `uuid` for `world_name`, or verify it matches a UUID already recorded there.
+    pub fn record_or_verify_world_uuid(
+        &self,
+        world_name: &str,
+        uuid: impl fmt::Display,
+    ) -> Result<(), StoreError> {
+        self.verify_lock()?;
+        let expected = uuid.to_string();
+        let world = self.world_id(world_name)?;
+        let world_id = i64::from(world);
+        let existing: Option<String> = self.conn.query_row(
+            "SELECT world_uuid FROM worlds WHERE id = ?1",
+            [world_id],
+            |row| row.get(0),
+        )?;
+        match existing {
+            Some(actual) if actual == expected => Ok(()),
+            Some(_) => Err(StoreError::Corrupt("world uuid mismatch")),
+            None => {
+                let changed = self.conn.execute(
+                    "UPDATE worlds SET world_uuid = ?1 WHERE id = ?2 AND world_uuid IS NULL",
+                    params![expected, world_id],
+                )?;
+                if changed == 1 {
+                    return Ok(());
+                }
+                let actual: Option<String> = self.conn.query_row(
+                    "SELECT world_uuid FROM worlds WHERE id = ?1",
+                    [world_id],
+                    |row| row.get(0),
+                )?;
+                if actual.as_deref() == Some(expected.as_str()) {
+                    Ok(())
+                } else {
+                    Err(StoreError::Corrupt("world uuid mismatch"))
+                }
+            }
+        }
+    }
+
+    /// Persist the slot of one container row.
+    pub fn set_container_slot(&self, id: RecordId, slot: Option<i64>) -> Result<usize, StoreError> {
+        self.verify_lock()?;
+        Ok(self.conn.execute(
+            "UPDATE container_logs SET slot = ?1 WHERE id = ?2",
+            params![slot, id],
+        )?)
+    }
+
     /// Insert `name` into a lookup table and return the id it holds. The in-memory interner is
     /// updated by the caller only after this succeeds, so a failed write cannot leave a name
     /// mapped to an id SQLite never stored.
@@ -293,6 +379,7 @@ impl SqliteStore {
                     .ok_or(StoreError::Corrupt("a container row without a material"))?,
                 amount: record.amount,
                 item_nbt: record.item_nbt.clone(),
+                slot: None,
             }),
             LogEvent::Entity(record) => Ok(Resolved::Entity {
                 timestamp: record.timestamp,
@@ -342,6 +429,7 @@ impl SqliteStore {
         if events.is_empty() {
             return Ok(0);
         }
+        self.verify_lock()?;
         let resolved: Vec<Resolved> = events
             .iter()
             .map(|event| self.resolve(event))
@@ -355,8 +443,8 @@ impl SqliteStore {
             )?;
             let mut containers = tx.prepare_cached(
                 "INSERT INTO container_logs \
-                 (timestamp, user_id, world_id, x, y, z, action, material_id, amount, item_nbt) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                 (timestamp, user_id, world_id, x, y, z, action, material_id, amount, item_nbt, slot) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             )?;
             let mut entities = tx.prepare_cached(
                 "INSERT INTO entity_logs \
@@ -416,6 +504,7 @@ impl SqliteStore {
                         material,
                         amount,
                         item_nbt,
+                        slot,
                     } => {
                         containers.execute(params![
                             timestamp,
@@ -428,6 +517,7 @@ impl SqliteStore {
                             i64::from(*material),
                             amount,
                             item_nbt.as_deref(),
+                            *slot,
                         ])?;
                     }
                     Resolved::Entity {
@@ -553,6 +643,7 @@ impl SqliteStore {
         if ids.is_empty() {
             return Ok(0);
         }
+        self.verify_lock()?;
         let mut values = Vec::with_capacity(ids.len() + 1);
         values.push(Value::Integer(state.code()));
         values.extend(ids.iter().copied().map(Value::Integer));
@@ -577,6 +668,7 @@ impl SqliteStore {
     /// Delete every row older than `before` from every log table, its mirror and the moves.
     /// Returns the rows removed.
     pub fn purge_before(&mut self, before: Timestamp) -> Result<usize, StoreError> {
+        self.verify_lock()?;
         let tx = self.conn.transaction()?;
         let mut removed = 0;
         for table in [
@@ -613,6 +705,96 @@ impl SqliteStore {
         tx.commit()?;
         Ok(removed)
     }
+
+    /// Delete rows matching the optional filters on a separate connection so maintenance does not
+    /// stall the ingestion worker.
+    pub fn purge_with_filter(
+        &self,
+        world_id: Option<i64>,
+        user_id: Option<i64>,
+        older_than_secs: Option<i64>,
+    ) -> Result<usize, StoreError> {
+        self.verify_lock()?;
+        match lock::database_path(&self.conn) {
+            Some(path) => purge_with_filter(path, world_id, user_id, older_than_secs),
+            None => purge_on_connection(&self.conn, world_id, user_id, older_than_secs),
+        }
+    }
+}
+
+/// Delete log rows matching the optional world, user and age filters on a fresh SQLite connection.
+pub fn purge_with_filter(
+    path: impl AsRef<Path>,
+    world_id: Option<i64>,
+    user_id: Option<i64>,
+    older_than_secs: Option<i64>,
+) -> Result<usize, StoreError> {
+    let conn = Connection::open(path)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    purge_on_connection(&conn, world_id, user_id, older_than_secs)
+}
+
+fn purge_on_connection(
+    conn: &Connection,
+    world_id: Option<i64>,
+    user_id: Option<i64>,
+    older_than_secs: Option<i64>,
+) -> Result<usize, StoreError> {
+    let before = older_than_secs.map(|secs| crate::types::unix_now().saturating_sub(secs));
+    let tx = conn.unchecked_transaction()?;
+    let mut removed = 0;
+    for table in [
+        "block_logs",
+        "container_logs",
+        "entity_logs",
+        "message_logs",
+        "item_logs",
+        "block_rolled_back",
+        "container_rolled_back",
+        "entity_rolled_back",
+        "message_rolled_back",
+        "item_rolled_back",
+    ] {
+        removed += purge_table(&tx, table, true, world_id, user_id, before)?;
+    }
+    for table in ["session_logs", "username_log", "session_rolled_back"] {
+        removed += purge_table(&tx, table, false, world_id, user_id, before)?;
+    }
+    if world_id.is_none() {
+        removed += purge_table(&tx, "rollbacks", false, None, user_id, before)?;
+    }
+    tx.commit()?;
+    Ok(removed)
+}
+
+fn purge_table(
+    conn: &Connection,
+    table: &str,
+    has_world: bool,
+    world_id: Option<i64>,
+    user_id: Option<i64>,
+    before: Option<Timestamp>,
+) -> Result<usize, StoreError> {
+    let mut conditions = Vec::new();
+    let mut values = Vec::new();
+    if has_world && let Some(world) = world_id {
+        values.push(Value::Integer(world));
+        conditions.push(format!("world_id = ?{}", values.len()));
+    }
+    if let Some(user) = user_id {
+        values.push(Value::Integer(user));
+        conditions.push(format!("user_id = ?{}", values.len()));
+    }
+    if let Some(before) = before {
+        values.push(Value::Integer(before));
+        conditions.push(format!("timestamp < ?{}", values.len()));
+    }
+    let sql = if conditions.is_empty() {
+        format!("DELETE FROM {table}")
+    } else {
+        format!("DELETE FROM {table} WHERE {}", conditions.join(" AND "))
+    };
+    Ok(conn.execute(&sql, params_from_iter(values.iter()))?)
 }
 
 #[cfg(test)]

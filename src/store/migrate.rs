@@ -11,7 +11,7 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 use super::StoreError;
-use super::schema::{MIGRATIONS, SCHEMA_VERSION};
+use super::schema::{DURABILITY_COLUMNS, MIGRATIONS, SCHEMA_VERSION};
 
 /// One row, written once by [`migrate`] and only updated by later migrations.
 const VERSION_TABLE: &str = "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)";
@@ -58,8 +58,8 @@ pub(super) fn migrate(conn: &Connection) -> Result<i64, StoreError> {
     // A fresh file: create the version table and run every migration, in one transaction.
     let transaction = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     transaction.execute_batch(VERSION_TABLE)?;
-    for (_version, sql) in MIGRATIONS {
-        transaction.execute_batch(sql)?;
+    for (version, sql) in MIGRATIONS {
+        apply_migration(&transaction, *version, sql)?;
     }
     stamp(&transaction, SCHEMA_VERSION)?;
     transaction.commit()?;
@@ -74,7 +74,7 @@ fn apply_pending(conn: &Connection, from: i64) -> Result<(), StoreError> {
         if *version <= from {
             continue;
         }
-        transaction.execute_batch(sql)?;
+        apply_migration(&transaction, *version, sql)?;
         stamp(&transaction, *version)?;
     }
     // A pre-version file has no row yet; when nothing newer than `from` exists this still inserts
@@ -82,6 +82,30 @@ fn apply_pending(conn: &Connection, from: i64) -> Result<(), StoreError> {
     stamp(&transaction, SCHEMA_VERSION)?;
     transaction.commit()?;
     Ok(())
+}
+
+fn apply_migration(conn: &Connection, version: i64, sql: &str) -> Result<(), StoreError> {
+    conn.execute_batch(sql)?;
+    if version == 3 {
+        for (table, column, alter) in DURABILITY_COLUMNS {
+            if !column_exists(conn, table, column)? {
+                conn.execute_batch(alter)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool, StoreError> {
+    let mut statement = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn stamp(conn: &Connection, version: i64) -> Result<(), StoreError> {

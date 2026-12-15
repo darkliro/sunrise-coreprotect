@@ -20,7 +20,7 @@ use crate::types::{Action, ContainerRecord, LogEvent};
 struct OpenContainer {
     world: WorldId,
     pos: BlockPos,
-    totals: BTreeMap<String, SnapshotStack>,
+    totals: BTreeMap<SlotKey, i64>,
 }
 
 #[derive(Default)]
@@ -29,10 +29,33 @@ pub(crate) struct OpenContainers {
 }
 
 impl OpenContainers {
-    /// Drop a player's snapshot, e.g. when they quit before closing the container.
-    pub(crate) fn forget(&mut self, player: PlayerId) -> bool {
-        self.entries.remove(&player).is_some()
+    fn take(&mut self, player: PlayerId) -> Option<OpenContainer> {
+        self.entries.remove(&player)
     }
+}
+
+/// Flush a player's open-container snapshot, e.g. on quit before the close event arrives.
+pub(crate) fn flush_player_containers(
+    server: &mut dyn ServerContext,
+    pipeline: &LogPipeline,
+    player_uuid: PlayerId,
+    open: &Mutex<OpenContainers>,
+) {
+    let session = open.lock().ok().and_then(|mut open| open.take(player_uuid));
+    let Some(session) = session else {
+        return;
+    };
+    let after = snapshot(server, &session.world, session.pos);
+    let user = player_name(server, player_uuid);
+    log_diff(
+        server,
+        pipeline,
+        &user,
+        &session.world,
+        session.pos,
+        &session.totals,
+        &after,
+    );
 }
 
 pub(crate) fn register(
@@ -67,24 +90,7 @@ pub(crate) fn register(
             if !toggles(&config).container_transactions {
                 return;
             }
-            let session = open
-                .lock()
-                .ok()
-                .and_then(|mut open| open.entries.remove(&event.player));
-            let Some(session) = session else {
-                return;
-            };
-            let after = snapshot(server, &session.world, session.pos);
-            let user = player_name(server, event.player);
-            log_diff(
-                server,
-                &pipeline,
-                &user,
-                &session.world,
-                session.pos,
-                &session.totals,
-                &after,
-            );
+            flush_player_containers(server, &pipeline, event.player, &open);
         });
     }
 
@@ -325,11 +331,11 @@ fn log_hopper_move(
     }
 }
 
-/// One material's running total and the item metadata of its most recent stack, so a diff can
-/// carry `item_nbt` when the snapshot is the side that still has the item.
-#[derive(Clone, Default)]
-struct SnapshotStack {
-    count: i64,
+/// One slot's stack identity: material plus metadata, so distinct stacks never merge.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SlotKey {
+    slot: usize,
+    material: String,
     nbt: Option<String>,
 }
 
@@ -337,17 +343,20 @@ fn snapshot(
     server: &mut dyn ServerContext,
     world: &WorldId,
     pos: BlockPos,
-) -> BTreeMap<String, SnapshotStack> {
-    let mut totals: BTreeMap<String, SnapshotStack> = BTreeMap::new();
+) -> BTreeMap<SlotKey, i64> {
+    let mut totals: BTreeMap<SlotKey, i64> = BTreeMap::new();
     server.with_container_world(world, &mut |view| {
         view.with_container(pos, &mut |inventory| {
             for slot in 0..inventory.size() {
-                if let Ok(Some(item)) = inventory.get(slot) {
-                    let entry = totals.entry(item.material.to_string()).or_default();
-                    entry.count += i64::from(item.amount);
-                    if let Some(nbt) = item_nbt(item) {
-                        entry.nbt = Some(nbt);
-                    }
+                if let Ok(Some(item)) = inventory.get(slot)
+                    && item.amount > 0
+                {
+                    let key = SlotKey {
+                        slot,
+                        material: item.material.to_string(),
+                        nbt: item_nbt(item),
+                    };
+                    totals.insert(key, i64::from(item.amount));
                 }
             }
         });
@@ -361,13 +370,13 @@ fn log_diff(
     user: &str,
     world: &WorldId,
     pos: BlockPos,
-    before: &BTreeMap<String, SnapshotStack>,
-    after: &BTreeMap<String, SnapshotStack>,
+    before: &BTreeMap<SlotKey, i64>,
+    after: &BTreeMap<SlotKey, i64>,
 ) {
-    let materials: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
-    for material in materials {
-        let previous = before.get(material).map(|stack| stack.count).unwrap_or(0);
-        let current = after.get(material).map(|stack| stack.count).unwrap_or(0);
+    let keys: BTreeSet<&SlotKey> = before.keys().chain(after.keys()).collect();
+    for key in keys {
+        let previous = before.get(key).copied().unwrap_or(0);
+        let current = after.get(key).copied().unwrap_or(0);
         let delta = current - previous;
         if delta == 0 {
             continue;
@@ -377,16 +386,15 @@ fn log_diff(
         } else {
             Action::ContainerRemove
         };
-        let side = if delta > 0 { after } else { before };
         let mut record = ContainerRecord::new(
             user,
             world.key().to_owned(),
             position(pos),
             action,
-            material.clone(),
+            key.material.clone(),
             delta,
         );
-        record.item_nbt = side.get(material).and_then(|stack| stack.nbt.clone());
+        record.item_nbt = key.nbt.clone();
         log(server, pipeline, LogEvent::Container(record));
     }
 }
@@ -396,7 +404,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn forgetting_a_quitting_player_drops_the_snapshot() {
+    fn taking_a_quitting_player_drops_the_snapshot() {
         let player = PlayerId::new(7);
         let mut open = OpenContainers::default();
         open.entries.insert(
@@ -407,8 +415,11 @@ mod tests {
                 totals: BTreeMap::new(),
             },
         );
-        assert!(open.forget(player));
+        assert!(open.take(player).is_some());
         assert!(open.entries.is_empty());
-        assert!(!open.forget(player), "a second quit finds nothing to drop");
+        assert!(
+            open.take(player).is_none(),
+            "a second quit finds nothing to drop"
+        );
     }
 }

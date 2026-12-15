@@ -10,7 +10,7 @@ use sunrise_plugin_sdk::events::player::{
 };
 use sunrise_plugin_sdk::prelude::*;
 
-use super::containers::OpenContainers;
+use super::containers::{OpenContainers, flush_player_containers};
 use super::{
     block_at, block_material, entity_snapshot, item_nbt, log, player_name, player_place, position,
     toggles,
@@ -58,11 +58,8 @@ pub(crate) fn register(
         let config = Arc::clone(&config);
         let open = Arc::clone(&open);
         ctx.subscribe::<PlayerQuitEvent>(EventPriority::Monitor, move |event, server| {
-            // Drop the open-container snapshot even when sessions are off, otherwise a player who
-            // quits with a container open leaks it for the life of the server.
-            if let Ok(mut open) = open.lock() {
-                open.forget(event.player);
-            }
+            // Flush any open-container diff before dropping the snapshot on disconnect.
+            flush_player_containers(server, &pipeline, event.player, &open);
             if !toggles(&config).player_sessions {
                 return;
             }

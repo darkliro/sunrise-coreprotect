@@ -292,12 +292,50 @@ CREATE TABLE IF NOT EXISTS skull (
 );
 "#;
 
+/// The tables migration 3 adds for durable rollback jobs and their lookup indices.
+pub(super) const DURABILITY_TABLES: &str = r#"
+CREATE TABLE IF NOT EXISTS rollback_jobs (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id      INTEGER,
+    kind         TEXT    NOT NULL,
+    status       TEXT    NOT NULL,
+    total_rows   INTEGER NOT NULL,
+    applied_rows INTEGER NOT NULL,
+    created_at   INTEGER NOT NULL,
+    updated_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS rollback_jobs_status ON rollback_jobs (status, created_at);
+CREATE INDEX IF NOT EXISTS rollback_jobs_user ON rollback_jobs (user_id, created_at);
+"#;
+
+/// Columns added by migration 3. They are checked before altering so a pre-version file whose
+/// tables already carry them still adopts the migration without failing.
+pub(super) const DURABILITY_COLUMNS: &[(&str, &str, &str)] = &[
+    (
+        "worlds",
+        "world_uuid",
+        "ALTER TABLE worlds ADD COLUMN world_uuid TEXT",
+    ),
+    (
+        "container_logs",
+        "slot",
+        "ALTER TABLE container_logs ADD COLUMN slot INTEGER",
+    ),
+    (
+        "container_rolled_back",
+        "slot",
+        "ALTER TABLE container_rolled_back ADD COLUMN slot INTEGER",
+    ),
+];
+
 /// The schema version this binary writes and reads.
-pub(super) const SCHEMA_VERSION: i64 = 2;
+pub(super) const SCHEMA_VERSION: i64 = 3;
 
 /// Ordered migrations; each is applied exactly once and is idempotent for a fresh file.
 ///
 /// Append only: never edit a shipped entry. Migration 1 is the whole original schema and every
 /// statement is `CREATE ... IF NOT EXISTS`, which is why a file written before versioning adopts
 /// v1 without any DDL on its tables. Migration 2 adds the remaining CoreProtect 22.4 tables.
-pub(super) const MIGRATIONS: &[(i64, &str)] = &[(1, SCHEMA), (2, PARITY_TABLES)];
+/// Migration 3 adds durable world UUIDs, container slots and rollback jobs.
+pub(super) const MIGRATIONS: &[(i64, &str)] =
+    &[(1, SCHEMA), (2, PARITY_TABLES), (3, DURABILITY_TABLES)];

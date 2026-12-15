@@ -9,7 +9,8 @@
 //! The row is not part of [`super::schema::SCHEMA`]: migration 1 predates it and must never change,
 //! so it is created here instead.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -17,13 +18,15 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{SqliteStore, StoreError};
 
-/// The lock row. `id = 1` makes SQLite itself refuse a second row.
+/// The lock row. `id = 1` makes SQLite itself refuse a second row. `token` fences writes against
+/// a lock that was stolen after acquisition.
 const LOCK_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS database_lock (
     id        INTEGER PRIMARY KEY CHECK (id = 1),
     pid       INTEGER NOT NULL,
     host      TEXT    NOT NULL,
     started   INTEGER NOT NULL,
-    heartbeat INTEGER NOT NULL
+    heartbeat INTEGER NOT NULL,
+    token     TEXT    NOT NULL DEFAULT ''
 )";
 
 /// A heartbeat older than this many seconds may be stolen.
@@ -36,7 +39,9 @@ const HEARTBEAT_SECONDS: u64 = 30;
 struct Holder {
     pid: u32,
     host: String,
+    started: i64,
     heartbeat: i64,
+    token: String,
 }
 
 fn now() -> i64 {
@@ -44,6 +49,16 @@ fn now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs() as i64)
         .unwrap_or(0)
+}
+
+fn new_token() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{}-{}-{}", host(), std::process::id(), nanos, sequence)
 }
 
 /// This machine's name. One value per process, so a row written by us always compares equal.
@@ -59,38 +74,108 @@ pub(super) fn host() -> &'static str {
 fn holder(conn: &Connection) -> Result<Option<Holder>, StoreError> {
     Ok(conn
         .query_row(
-            "SELECT pid, host, heartbeat FROM database_lock WHERE id = 1",
+            "SELECT pid, host, started, heartbeat, token FROM database_lock WHERE id = 1",
             [],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get(2)?)),
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            },
         )
         .optional()?
-        .map(|(pid, host, heartbeat)| Holder {
+        .map(|(pid, host, started, heartbeat, token)| Holder {
             pid: u32::try_from(pid).unwrap_or(u32::MAX),
             host,
+            started,
             heartbeat,
+            token,
         }))
 }
 
-/// Take the row, replacing whatever is there. Used for a fresh table and for a steal.
-fn take(conn: &Connection) -> Result<(), StoreError> {
-    let sql = "INSERT INTO database_lock (id, pid, host, started, heartbeat) \
-               VALUES (1, ?1, ?2, ?3, ?3) \
-               ON CONFLICT(id) DO UPDATE SET \
-                   pid = excluded.pid, host = excluded.host, \
-                   started = excluded.started, heartbeat = excluded.heartbeat";
-    match conn.execute(sql, params![i64::from(std::process::id()), host(), now()]) {
+fn ensure_schema(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch(LOCK_SCHEMA)?;
+    if !column_exists(conn, "database_lock", "token")? {
+        conn.execute_batch("ALTER TABLE database_lock ADD COLUMN token TEXT NOT NULL DEFAULT ''")?;
+    }
+    Ok(())
+}
+
+fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool, StoreError> {
+    let mut statement = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Take a fresh row. Used when no holder exists.
+fn take_fresh(conn: &Connection, token: &str) -> Result<(), StoreError> {
+    let sql = "INSERT INTO database_lock (id, pid, host, started, heartbeat, token) \
+               VALUES (1, ?1, ?2, ?3, ?3, ?4)";
+    match conn.execute(
+        sql,
+        params![i64::from(std::process::id()), host(), now(), token],
+    ) {
         Ok(_) => Ok(()),
         Err(error) if busy(&error) => Err(StoreError::Busy(error.to_string())),
         Err(error) => Err(StoreError::Sqlite(error)),
     }
 }
 
-fn refresh(conn: &Connection) -> Result<(), StoreError> {
-    conn.execute(
-        "UPDATE database_lock SET heartbeat = ?1 WHERE id = 1 AND pid = ?2 AND host = ?3",
-        params![now(), i64::from(std::process::id()), host()],
+/// Replace the exact stale row we inspected; fails cleanly if another process got there first.
+fn steal(conn: &Connection, held: &Holder, token: &str) -> Result<bool, StoreError> {
+    let changed = conn.execute(
+        "UPDATE database_lock SET pid = ?1, host = ?2, started = ?3, heartbeat = ?3, token = ?4 \
+         WHERE id = 1 AND pid = ?5 AND host = ?6 AND started = ?7 AND heartbeat = ?8 \
+           AND token = ?9",
+        params![
+            i64::from(std::process::id()),
+            host(),
+            now(),
+            token,
+            i64::from(held.pid),
+            held.host,
+            held.started,
+            held.heartbeat,
+            held.token,
+        ],
     )?;
-    Ok(())
+    Ok(changed == 1)
+}
+
+/// Adopt a leftover row owned by this process (for example after a panic) with a fresh token.
+fn adopt(conn: &Connection, held: &Holder, token: &str) -> Result<bool, StoreError> {
+    let changed = conn.execute(
+        "UPDATE database_lock SET heartbeat = ?1, token = ?2 \
+         WHERE id = 1 AND pid = ?3 AND host = ?4 AND started = ?5 AND heartbeat = ?6 \
+           AND token = ?7",
+        params![
+            now(),
+            token,
+            i64::from(std::process::id()),
+            host(),
+            held.started,
+            held.heartbeat,
+            held.token,
+        ],
+    )?;
+    Ok(changed == 1)
+}
+
+fn refresh_token(conn: &Connection, token: &str) -> Result<usize, StoreError> {
+    Ok(conn.execute(
+        "UPDATE database_lock SET heartbeat = ?1 \
+         WHERE id = 1 AND pid = ?2 AND host = ?3 AND token = ?4",
+        params![now(), i64::from(std::process::id()), host(), token],
+    )?)
 }
 
 fn busy(error: &rusqlite::Error) -> bool {
@@ -133,11 +218,12 @@ fn process_alive(pid: u32) -> bool {
 /// in that set belongs to another store, while a matching row that is not is a leftover from an
 /// open that never released (a panic) and is refreshed in place.
 pub(super) fn acquire(conn: &Connection) -> Result<(), StoreError> {
-    conn.execute_batch(LOCK_SCHEMA)?;
+    ensure_schema(conn)?;
     let key = database_key(conn);
+    let token = new_token();
     let Some(held) = holder(conn)? else {
-        take(conn)?;
-        remember(key);
+        take_fresh(conn, &token)?;
+        remember(key, &token);
         return Ok(());
     };
     if held.pid == std::process::id() && held.host == host() {
@@ -147,14 +233,26 @@ pub(super) fn acquire(conn: &Connection) -> Result<(), StoreError> {
                 host: held.host,
             });
         }
-        refresh(conn)?;
-        remember(key);
-        return Ok(());
+        if adopt(conn, &held, &token)? {
+            remember(key, &token);
+            return Ok(());
+        }
+        let current = holder(conn)?.unwrap_or(held);
+        return Err(StoreError::Locked {
+            pid: current.pid,
+            host: current.host,
+        });
     }
     if may_steal(&held) {
-        take(conn)?;
-        remember(key);
-        return Ok(());
+        if steal(conn, &held, &token)? {
+            remember(key, &token);
+            return Ok(());
+        }
+        let current = holder(conn)?.unwrap_or(held);
+        return Err(StoreError::Locked {
+            pid: current.pid,
+            host: current.host,
+        });
     }
     Err(StoreError::Locked {
         pid: held.pid,
@@ -162,7 +260,31 @@ pub(super) fn acquire(conn: &Connection) -> Result<(), StoreError> {
     })
 }
 
+/// Verify this store still owns the exact lock row it acquired before a write.
+pub(super) fn verify(conn: &Connection) -> Result<(), StoreError> {
+    let key = held_key(conn);
+    let Some(token) = token_for(&key) else {
+        return Err(StoreError::Corrupt("database lock token is missing"));
+    };
+    match holder(conn)? {
+        Some(held)
+            if held.pid == std::process::id() && held.host == host() && held.token == token =>
+        {
+            Ok(())
+        }
+        Some(held) => Err(StoreError::Locked {
+            pid: held.pid,
+            host: held.host,
+        }),
+        None => Err(StoreError::Corrupt("database lock row is missing")),
+    }
+}
+
 /// The absolute path of the `main` database, used as the process-local ownership key.
+pub(super) fn database_path(conn: &Connection) -> Option<String> {
+    database_key(conn)
+}
+
 fn database_key(conn: &Connection) -> Option<String> {
     let mut statement = conn.prepare("PRAGMA database_list").ok()?;
     let mut rows = statement.query([]).ok()?;
@@ -184,48 +306,65 @@ fn database_key(conn: &Connection) -> Option<String> {
     None
 }
 
-fn held_files() -> &'static Mutex<HashSet<String>> {
-    static HELD: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    HELD.get_or_init(|| Mutex::new(HashSet::new()))
+fn held_key(conn: &Connection) -> String {
+    database_key(conn).unwrap_or_else(|| "memory".to_owned())
+}
+
+fn held_files() -> &'static Mutex<HashMap<String, String>> {
+    static HELD: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    HELD.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn holds(key: &str) -> bool {
     held_files()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .contains(key)
+        .contains_key(key)
 }
 
-fn remember(key: Option<String>) {
-    if let Some(key) = key {
-        held_files()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(key);
-    }
+fn token_for(key: &str) -> Option<String> {
+    held_files()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(key)
+        .cloned()
+}
+
+fn remember(key: Option<String>, token: &str) {
+    let key = key.unwrap_or_else(|| "memory".to_owned());
+    held_files()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key, token.to_owned());
 }
 
 fn forget(key: Option<String>) {
-    if let Some(key) = key {
-        held_files()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&key);
-    }
+    let key = key.unwrap_or_else(|| "memory".to_owned());
+    held_files()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&key);
 }
 
 /// Delete the row when this process holds it. Called from [`SqliteStore`]'s `Drop`.
 pub(super) fn release(conn: &Connection) {
-    let _ = conn.execute(
-        "DELETE FROM database_lock WHERE id = 1 AND pid = ?1 AND host = ?2",
-        params![i64::from(std::process::id()), host()],
-    );
-    forget(database_key(conn));
+    let key = database_key(conn);
+    if let Some(token) = token_for(&key.clone().unwrap_or_else(|| "memory".to_owned())) {
+        let _ = conn.execute(
+            "DELETE FROM database_lock \
+             WHERE id = 1 AND pid = ?1 AND host = ?2 AND token = ?3",
+            params![i64::from(std::process::id()), host(), token],
+        );
+    }
+    forget(key);
 }
 
 /// Move the heartbeat forward when this process holds the row; nothing otherwise.
 pub(super) fn heartbeat(conn: &Connection) {
-    let _ = refresh(conn);
+    let key = held_key(conn);
+    if let Some(token) = token_for(&key) {
+        let _ = refresh_token(conn, &token);
+    }
 }
 
 impl SqliteStore {
@@ -235,6 +374,14 @@ impl SqliteStore {
         if self.owns_lock {
             heartbeat(&self.conn);
         }
+    }
+
+    /// Verify this store still holds the lock row it acquired before a write.
+    pub(super) fn verify_lock(&self) -> Result<(), StoreError> {
+        if self.owns_lock {
+            verify(&self.conn)?;
+        }
+        Ok(())
     }
 
     /// How often the worker must call [`Self::heartbeat`]; `None` when this store owns no row.
