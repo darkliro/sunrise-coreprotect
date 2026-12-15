@@ -674,22 +674,37 @@ impl CoreProtectService {
         world_name: Option<&str>,
         user_name: Option<&str>,
         older_than_secs: Option<i64>,
-    ) -> Result<usize, StoreError> {
-        if self.database == Path::new(":memory:") {
-            return match older_than_secs {
-                Some(seconds) => self.purge_before(unix_now().saturating_sub(seconds)),
-                None => Ok(0),
-            };
-        }
+    ) -> Result<usize, String> {
         let world_id = match world_name {
-            Some(name) => self.lookup_id("worlds", name)?,
+            Some(name) => match self
+                .lookup_id("worlds", name)
+                .map_err(|error| error.to_string())?
+            {
+                Some(id) => Some(id),
+                None => return Err(format!("unknown world '{name}'")),
+            },
             None => None,
         };
         let user_id = match user_name {
-            Some(name) => self.lookup_id("users", name)?,
+            Some(name) => match self
+                .lookup_id("users", name)
+                .map_err(|error| error.to_string())?
+            {
+                Some(id) => Some(id),
+                None => return Err(format!("unknown user '{name}'")),
+            },
             None => None,
         };
+        if self.database == Path::new(":memory:") {
+            return match older_than_secs {
+                Some(seconds) => self
+                    .purge_before(unix_now().saturating_sub(seconds))
+                    .map_err(|error| error.to_string()),
+                None => Ok(0),
+            };
+        }
         self.with_aux_store(|store| store.purge_with_filter(world_id, user_id, older_than_secs))
+            .map_err(|error| error.to_string())
     }
 
     fn lookup_id(&self, table: &str, name: &str) -> Result<Option<i64>, StoreError> {
@@ -929,7 +944,7 @@ impl CoreProtectService {
             Direction::Restore => RollbackState::Restored,
         };
         let config = self.config();
-        let defer = server.batch_host().is_none() && plan_exceeds_budget(&config, blocks);
+        let defer = plan_exceeds_budget(&config, blocks);
         if defer {
             let mut remaining = blocks.to_vec();
             let applied_blocks =
@@ -1116,7 +1131,7 @@ impl CoreProtectService {
             .map_err(|error| error.to_string())
     }
 
-    fn tick_rollback_jobs(&self, server: &mut dyn ServerContext) {
+    pub fn tick_rollback_jobs(&self, server: &mut dyn ServerContext) {
         let jobs = {
             let mut guard = Self::guard(&self.active_rollback_jobs);
             std::mem::take(&mut *guard)
@@ -1129,8 +1144,12 @@ impl CoreProtectService {
             match self.advance_rollback_job(server, &mut job) {
                 Ok(true) => {}
                 Ok(false) => keep.push(job),
-                Err(_) => {
+                Err(error) => {
                     let _ = self.cancel_job_row(job.job_id);
+                    server.logger().warn(
+                        PLUGIN_NAME,
+                        &format!("rollback job {} failed: {error}", job.job_id),
+                    );
                 }
             }
         }
@@ -1186,6 +1205,20 @@ impl CoreProtectService {
         } else {
             Ok(false)
         }
+    }
+
+    fn recover_stale_rollback_jobs(&self) -> Result<usize, String> {
+        let jobs = self
+            .with_aux_store(|store| store.active_rollback_jobs())
+            .map_err(|error| error.to_string())?;
+        let mut recovered = 0;
+        for job in jobs {
+            if job.status == "running" {
+                self.cancel_job_row(job.id)?;
+                recovered += 1;
+            }
+        }
+        Ok(recovered)
     }
 
     pub fn cancel_active_rollback(&self, user_name: &str) -> Result<usize, String> {
@@ -1536,9 +1569,13 @@ fn apply_blocks_budget(
         if staged.is_empty() {
             continue;
         }
-        if let Some(owner) = batch_owner.as_ref()
-            && server.batch_host().is_some()
-        {
+        if let Some(owner) = batch_owner.as_ref() {
+            if server.batch_host().is_none() {
+                return Err((
+                    applied,
+                    "rollback batch failed: host disappeared mid-rollback".to_owned(),
+                ));
+            }
             if let Err(error) = apply_batch(server, owner, &world_id, &staged, &mut applied) {
                 return Err((applied, error));
             }
@@ -2090,6 +2127,9 @@ impl Plugin for CoreProtectPlugin {
         if has_effect_host {
             service.set_effect_owner(Some(ctx.effect_owner()));
         }
+        service
+            .recover_stale_rollback_jobs()
+            .map_err(SdkError::PluginError)?;
         service
             .track_server_worlds(ctx.server())
             .map_err(SdkError::PluginError)?;

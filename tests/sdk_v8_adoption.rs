@@ -583,7 +583,11 @@ impl Rig {
 
     fn tick(&mut self) {
         self.tick_now += 1;
-        self.host.live_mut().advance_folia(1);
+        if ServerContext::batch_host(&mut self.host).is_some() {
+            self.service.tick_rollback_jobs(&mut self.host);
+        } else {
+            self.host.live_mut().advance_folia(1);
+        }
         let now = self.tick_now;
         self.host.live_mut().tick_scheduler(now);
     }
@@ -893,17 +897,17 @@ fn partial_multi_batch_rollback_failure_keeps_ledger_consistent() -> SdkResult<(
     }
     rig.host.set_batch_fail_flush_on(Some(2));
 
-    let (result, messages) = rig.dispatch("/co rollback r:#global")?;
+    let messages = rig.run_ok("/co rollback r:#global");
     assert!(
-        matches!(result, CommandResult::Error(_)),
-        "expected rollback error, got {result:?} {messages:?}"
-    );
-    assert!(
-        messages
-            .iter()
-            .any(|line| line.contains("injected BatchHost flush veto")),
+        messages.iter().any(|line| line.contains("Rolled back")),
         "{messages:?}"
     );
+    let stats = rig.host.batch_stats();
+    assert_eq!(stats.flushes, 1, "{stats:?}");
+    assert_eq!(rig.block(&world, first).material, MaterialId::AIR);
+    assert_eq!(rig.block(&world, second).material, stone());
+
+    rig.tick();
     let stats = rig.host.batch_stats();
     assert_eq!(stats.flushes, 2, "{stats:?}");
     assert_eq!(rig.block(&world, first).material, MaterialId::AIR);
@@ -923,6 +927,14 @@ fn partial_multi_batch_rollback_failure_keeps_ledger_consistent() -> SdkResult<(
     };
     assert_eq!(flag_at(first), RollbackState::RolledBack.code());
     assert_eq!(flag_at(second), RollbackState::Live.code());
+    let job_status: String = connection
+        .query_row(
+            "SELECT status FROM rollback_jobs ORDER BY id DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read rollback job status");
+    assert_eq!(job_status, "cancelled");
     drop(connection);
 
     let info = rig
@@ -942,6 +954,91 @@ fn partial_multi_batch_rollback_failure_keeps_ledger_consistent() -> SdkResult<(
             .expect("read last rollback")
             .is_none()
     );
+
+    rig.disable_all()
+}
+
+#[test]
+fn filtered_purge_unknown_world_fails_closed() -> SdkResult<()> {
+    let world = WorldId::new("overworld")?;
+    let mut rig = Rig::boot(
+        "purge-unknown-world",
+        TestHost::plain(),
+        vec![WorldSpec::new(world.clone())],
+    )?;
+
+    let pos = BlockPos::new(20, 64, 20);
+    rig.place_block(&world, pos)?;
+    rig.flush();
+
+    let database = rig.service.database().to_path_buf();
+    let connection = rusqlite::Connection::open(&database).expect("open database");
+    connection
+        .execute("UPDATE block_logs SET timestamp = timestamp - 100", [])
+        .expect("age block log rows");
+    let before: i64 = connection
+        .query_row("SELECT COUNT(*) FROM block_logs", [], |row| row.get(0))
+        .expect("count block logs");
+    assert!(before > 0, "expected a logged block row");
+    drop(connection);
+
+    let (result, messages) = rig.dispatch("/co purge r:#does_not_exist t:1s")?;
+    assert!(
+        matches!(result, CommandResult::Error(_)),
+        "expected purge error, got {result:?} {messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|line| line.contains("unknown world 'does_not_exist'")),
+        "{messages:?}"
+    );
+
+    let connection = rusqlite::Connection::open(&database).expect("open database");
+    let after: i64 = connection
+        .query_row("SELECT COUNT(*) FROM block_logs", [], |row| row.get(0))
+        .expect("count block logs");
+    assert_eq!(after, before, "unknown world filter deleted rows");
+    drop(connection);
+
+    rig.disable_all()
+}
+
+#[test]
+fn startup_cancels_stale_running_rollback_jobs() -> SdkResult<()> {
+    let world = WorldId::new("overworld")?;
+    let mut rig = Rig::boot(
+        "stale-rollback-job",
+        TestHost::plain(),
+        vec![WorldSpec::new(world)],
+    )?;
+
+    let database = rig.service.database().to_path_buf();
+    {
+        let connection = rusqlite::Connection::open(&database).expect("open database");
+        connection
+            .execute(
+                "INSERT INTO rollback_jobs \
+                 (user_id, kind, status, total_rows, applied_rows, created_at, updated_at) \
+                 VALUES (NULL, 'rollback', 'running', 5, 2, 1, 1)",
+                [],
+            )
+            .expect("insert stale job");
+    }
+
+    rig.disable()?;
+    rig.re_enable()?;
+    {
+        let connection = rusqlite::Connection::open(&database).expect("open database");
+        let status: String = connection
+            .query_row(
+                "SELECT status FROM rollback_jobs ORDER BY id DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read recovered job status");
+        assert_eq!(status, "cancelled");
+    }
 
     rig.disable_all()
 }

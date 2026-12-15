@@ -379,7 +379,7 @@ impl SqliteStore {
                     .ok_or(StoreError::Corrupt("a container row without a material"))?,
                 amount: record.amount,
                 item_nbt: record.item_nbt.clone(),
-                slot: None,
+                slot: record.slot.map(i64::from),
             }),
             LogEvent::Entity(record) => Ok(Resolved::Entity {
                 timestamp: record.timestamp,

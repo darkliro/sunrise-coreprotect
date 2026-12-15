@@ -393,6 +393,7 @@ pub struct ContainerRecord {
     pub material: String,
     pub amount: i64,
     pub item_nbt: Option<String>,
+    pub slot: Option<u16>,
 }
 
 impl ContainerRecord {
@@ -413,6 +414,7 @@ impl ContainerRecord {
             material: material.into(),
             amount,
             item_nbt: None,
+            slot: None,
         }
     }
 }

@@ -395,6 +395,7 @@ fn log_diff(
             delta,
         );
         record.item_nbt = key.nbt.clone();
+        record.slot = u16::try_from(key.slot).ok();
         log(server, pipeline, LogEvent::Container(record));
     }
 }
