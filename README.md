@@ -4,11 +4,12 @@
 built for Java/Paper admins tired of tick freezes and for Rust developers who want a clean SDK 8
 plugin.**
 
-`sunrise-coreprotect` is a first-party, [CoreProtect](https://github.com/PlayPro/CoreProtect)
-22.4-parity engine that owns the SQLite schema, the bounded async write pipeline, the moderator
-filter grammar, the rollback planner, the listener wiring and the `/co` command surface. Every
-game and world access goes through the SDK `ServerContext`, so the engine is testable without a
-running server.
+`sunrise-coreprotect` is a first-party, independent Rust clean-room implementation compatible
+with [CoreProtect](https://github.com/PlayPro/CoreProtect)'s command syntax and `co_*` schema,
+with zero upstream code. It owns the SQLite schema, the bounded async write pipeline, the
+moderator filter grammar, the rollback planner, the listener wiring and the `/co` command
+surface. Every game and world access goes through the SDK `ServerContext`, so the engine is
+testable without a running server.
 
 ## Why not just use a Paper/Spigot plugin?
 
@@ -40,10 +41,10 @@ bridge. `sunrise-plugin check .` validates the crate before packing.
 
 ## What it does
 
-- **18/18 upstream SQLite tables** — the `co_*` schema mapped to `block_logs`, `container_logs`,
+- **18/18 CoreProtect-compatible SQLite tables** — the `co_*` schema mapped to `block_logs`, `container_logs`,
   `entity_logs`, `item_logs`, `message_logs`, `session_logs`, `username_log`, the interned
-  `users` / `materials` / `worlds` / `entity_map` tables, the parity `art_map` / `sign` / `skull`
-  tables and the `*_rolled_back` undo mirrors, all in WAL mode with forward migrations.
+  `users` / `materials` / `worlds` / `entity_map` tables, the compatible `art_map` / `sign` /
+  `skull` tables and the `*_rolled_back` undo mirrors, all in WAL mode with forward migrations.
 - **Bounded async pipeline** — tick handlers only enqueue; one worker commits batches on a size
   or time trigger. Queries go through the same worker, and drop/overflow counters are exposed
   through `/co status` and `/co consumer`.
@@ -79,7 +80,7 @@ Root command: `/co`. Console senders bypass permission checks.
 |---|---|---|
 | `/co help` | — | List the command surface. |
 | `/co inspect [page:<n>]` | `/co i` | Toggle the click inspector; click a block to read its history, right-click a container. |
-| `/co lookup <filters> [#count\|#summary]` | `/co l` | Search the logs. Without `r:` the search is global, matching CoreProtect 22.x. |
+| `/co lookup <filters> [#count\|#summary]` | `/co l` | Search the logs. Without `r:` the search is global, matching CoreProtect. |
 | `/co rollback <filters> [#preview]` | `/co rb` | Revert matching changes; `#preview` arms `/co apply`. |
 | `/co restore <filters> [#preview]` | `/co rs` | Re-apply matching changes; `#preview` arms `/co apply`. |
 | `/co undo` | — | Undo the caller's own newest completed rollback or restore. |
@@ -216,7 +217,7 @@ Built against [`sunrise-plugin-sdk`](https://github.com/darkliro/sunrise-plugin-
 | Config | `<plugins>/sunrise-coreprotect/coreprotect.toml`, `[coreprotect]` section |
 | Database | `coreprotect/coreprotect.db` by default |
 
-The path dependency in `Cargo.toml` requires `sunrise-plugin-sdk ^8.1.2`. On enable the plugin
+The tagged git dependency in `Cargo.toml` pins `sunrise-plugin-sdk` `v8.1.2`. On enable the plugin
 reads `[coreprotect]`, opens the SQLite store, loads `blacklist.txt`, starts the pipeline worker,
 registers the service and `/co`, and subscribes every listener family. On disable it stops the
 worker, unregisters the commands and listeners, revokes owned batches, drops the `EffectOwner`
@@ -238,10 +239,8 @@ Inside a server, register `CoreProtectPlugin::new()`, retrieve `CoreProtectServi
 service registry, and share it with other plugins. SQLite arrives through the bundled `rusqlite`,
 and no Bukkit, Paper or Folia type crosses its API.
 
-Requires Rust 1.95 and edition 2024. The crate depends on a local `../sunrise-plugin-sdk`
-checkout, so clone
-[`sunrise-plugin-sdk`](https://github.com/darkliro/sunrise-plugin-sdk) next to this repository
-before building.
+Requires Rust 1.95 and edition 2024. The crate builds standalone from the tagged
+[`sunrise-plugin-sdk`](https://github.com/darkliro/sunrise-plugin-sdk) `v8.1.2` git dependency.
 
 ```sh
 cargo build --locked
@@ -294,9 +293,8 @@ in `Cargo.toml`. This is a source-available license, not an OSI open-source lice
 
 ## Attribution
 
-`sunrise-coreprotect` is an independent implementation of CoreProtect's logging, inspection and
-rollback behaviour for the Sunrise plugin SDK. The parity target is
-[CoreProtect 22.4 by PlayPro / IntelliDev](https://github.com/PlayPro/CoreProtect); CoreProtect is
-not bundled, and no upstream code is included here. Command names, filter syntax and the
-`co_*` schema are modelled after CoreProtect so existing moderators and documentation still
-apply.
+`sunrise-coreprotect` is an independent Rust clean-room implementation compatible with
+[CoreProtect](https://github.com/PlayPro/CoreProtect)'s command syntax and `co_*` schema for the
+Sunrise plugin SDK; zero upstream code is included here. CoreProtect is not bundled. Command
+names, filter syntax and the `co_*` schema follow CoreProtect conventions so existing moderators
+and documentation still apply.
