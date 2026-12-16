@@ -60,6 +60,20 @@ pub const LEGACY_CONFIG_PATH: &str = "suntps.toml";
 /// The pre-rename database directory, used only when the new file is absent.
 pub const LEGACY_DATABASE_DIR: &str = "suntps";
 
+/// Hard cap on rows a `/co rollback` or `/co restore` plan may materialize in memory.
+pub const MAX_ROLLBACK_PLAN_ROWS: usize = 250_000;
+
+/// Refuse a rollback/restore plan that would materialize more than [`MAX_ROLLBACK_PLAN_ROWS`].
+pub fn ensure_rollback_plan_within_limit(total: usize) -> Result<(), String> {
+    if total > MAX_ROLLBACK_PLAN_ROWS {
+        return Err(format!(
+            "rollback/restore plan would materialize {total} rows, exceeding the \
+             {MAX_ROLLBACK_PLAN_ROWS}-row safety cap; add filters (time, user, radius, ...) and retry"
+        ));
+    }
+    Ok(())
+}
+
 /// A `/co rollback` or `/co restore` waiting for `/co apply` or `/co cancel`.
 #[derive(Clone, Debug)]
 pub struct PendingRollback {
@@ -75,6 +89,10 @@ pub struct PendingRollback {
 impl PendingRollback {
     pub fn total_rows(&self) -> usize {
         self.blocks.len() + self.containers.len() + self.entities.len() + self.items.len()
+    }
+
+    pub fn ensure_within_limit(&self) -> Result<(), String> {
+        ensure_rollback_plan_within_limit(self.total_rows())
     }
 
     fn is_expired(&self, now: Timestamp) -> bool {
@@ -638,6 +656,19 @@ impl CoreProtectService {
 
     pub fn lookup_counts(&self, world: &str, filter: Filter) -> Result<LookupCounts, StoreError> {
         let blocks = self.count(world, filter.clone())?;
+        if self.database != Path::new(":memory:") {
+            return self.with_aux_store(|store| {
+                Ok(LookupCounts {
+                    blocks,
+                    containers: store.count_containers(world, &filter)?,
+                    entities: store.count_entities(world, &filter)?,
+                    items: store.count_items(world, &filter)?,
+                    messages: store.count_messages(world, &filter)?,
+                    sessions: store.count_sessions(&filter)?,
+                    usernames: store.count_usernames(&filter)?,
+                })
+            });
+        }
         let containers =
             count_pages(|limit, offset| self.containers(world, filter.clone(), limit, offset))?;
         let entities =
@@ -931,6 +962,12 @@ impl CoreProtectService {
         entities: &[EntityRow],
         items: &[ItemRow],
     ) -> Result<(RecordId, AppliedCounts), String> {
+        let total_rows = blocks
+            .len()
+            .saturating_add(containers.len())
+            .saturating_add(entities.len())
+            .saturating_add(items.len());
+        ensure_rollback_plan_within_limit(total_rows)?;
         self.prevalidate_move_worlds(server, blocks, containers, entities, items)?;
         let label = match direction {
             Direction::Rollback => "rollback",

@@ -734,6 +734,9 @@ pub fn purge_with_filter(
     purge_on_connection(&conn, world_id, user_id, older_than_secs)
 }
 
+/// Rows deleted per transaction so maintenance never blocks live ingestion for long.
+const PURGE_BATCH_SIZE: usize = 5_000;
+
 fn purge_on_connection(
     conn: &Connection,
     world_id: Option<i64>,
@@ -741,7 +744,7 @@ fn purge_on_connection(
     older_than_secs: Option<i64>,
 ) -> Result<usize, StoreError> {
     let before = older_than_secs.map(|secs| crate::types::unix_now().saturating_sub(secs));
-    let tx = conn.unchecked_transaction()?;
+    let checkpoint = lock::database_path(conn).is_some();
     let mut removed = 0;
     for table in [
         "block_logs",
@@ -749,31 +752,62 @@ fn purge_on_connection(
         "entity_logs",
         "message_logs",
         "item_logs",
+    ] {
+        removed += purge_table(
+            conn, table, "id", true, world_id, user_id, before, checkpoint,
+        )?;
+    }
+    for table in [
         "block_rolled_back",
         "container_rolled_back",
         "entity_rolled_back",
         "message_rolled_back",
         "item_rolled_back",
     ] {
-        removed += purge_table(&tx, table, true, world_id, user_id, before)?;
+        removed += purge_table(
+            conn, table, "rowid", true, world_id, user_id, before, checkpoint,
+        )?;
     }
-    for table in ["session_logs", "username_log", "session_rolled_back"] {
-        removed += purge_table(&tx, table, false, world_id, user_id, before)?;
+    for table in ["session_logs", "username_log"] {
+        removed += purge_table(
+            conn, table, "id", false, world_id, user_id, before, checkpoint,
+        )?;
     }
+    removed += purge_table(
+        conn,
+        "session_rolled_back",
+        "rowid",
+        false,
+        world_id,
+        user_id,
+        before,
+        checkpoint,
+    )?;
     if world_id.is_none() {
-        removed += purge_table(&tx, "rollbacks", false, None, user_id, before)?;
+        removed += purge_table(
+            conn,
+            "rollbacks",
+            "id",
+            false,
+            None,
+            user_id,
+            before,
+            checkpoint,
+        )?;
     }
-    tx.commit()?;
     Ok(removed)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn purge_table(
     conn: &Connection,
     table: &str,
+    id_column: &str,
     has_world: bool,
     world_id: Option<i64>,
     user_id: Option<i64>,
     before: Option<Timestamp>,
+    checkpoint: bool,
 ) -> Result<usize, StoreError> {
     let mut conditions = Vec::new();
     let mut values = Vec::new();
@@ -789,12 +823,31 @@ fn purge_table(
         values.push(Value::Integer(before));
         conditions.push(format!("timestamp < ?{}", values.len()));
     }
-    let sql = if conditions.is_empty() {
-        format!("DELETE FROM {table}")
+    let filter = if conditions.is_empty() {
+        String::new()
     } else {
-        format!("DELETE FROM {table} WHERE {}", conditions.join(" AND "))
+        format!(" WHERE {}", conditions.join(" AND "))
     };
-    Ok(conn.execute(&sql, params_from_iter(values.iter()))?)
+    values.push(Value::Integer(PURGE_BATCH_SIZE as i64));
+    let limit_index = values.len();
+    let sql = format!(
+        "DELETE FROM {table} WHERE {id_column} IN \
+         (SELECT {id_column} FROM {table}{filter} LIMIT ?{limit_index})"
+    );
+    let mut removed = 0;
+    loop {
+        let tx = conn.unchecked_transaction()?;
+        let deleted = tx.execute(&sql, params_from_iter(values.iter()))?;
+        tx.commit()?;
+        removed += deleted;
+        if deleted == 0 {
+            break;
+        }
+        if checkpoint {
+            conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))?;
+        }
+    }
+    Ok(removed)
 }
 
 #[cfg(test)]

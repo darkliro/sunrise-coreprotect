@@ -4,9 +4,10 @@ use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter};
 
 use super::super::query::{
-    BLOCK_FROM, BLOCK_SELECT, Filter, ITEM_FROM, ITEM_SELECT, MESSAGE_FROM, MESSAGE_SELECT, Order,
-    block_query_sql, count_sql, item_query_sql, message_query_sql, session_query_sql, summary_sql,
-    username_query_sql,
+    BLOCK_FROM, BLOCK_SELECT, BlockSql, Filter, ITEM_FROM, ITEM_SELECT, MESSAGE_FROM,
+    MESSAGE_SELECT, Order, block_query_sql, count_item_sql, count_message_sql, count_session_sql,
+    count_sql, count_username_sql, item_query_sql, message_query_sql, session_query_sql,
+    summary_sql, username_query_sql,
 };
 use super::super::types::{Action, Position, RecordId, Table, Timestamp};
 use super::{SqliteStore, StoreError};
@@ -175,6 +176,46 @@ impl SqliteStore {
     /// How many block rows match `filter`, without paging.
     pub fn count_blocks(&self, world: &str, filter: &Filter) -> Result<i64, StoreError> {
         let built = count_sql(world, filter);
+        self.count_query(built)
+    }
+
+    /// How many container rows match `filter`, without paging.
+    pub fn count_containers(&self, world: &str, filter: &Filter) -> Result<i64, StoreError> {
+        let built = count_container_sql(filter, world);
+        self.count_query(built)
+    }
+
+    /// How many entity rows match `filter`, without paging.
+    pub fn count_entities(&self, world: &str, filter: &Filter) -> Result<i64, StoreError> {
+        let built = count_entity_sql(filter, world);
+        self.count_query(built)
+    }
+
+    /// How many item rows match `filter`, without paging.
+    pub fn count_items(&self, world: &str, filter: &Filter) -> Result<i64, StoreError> {
+        let built = count_item_sql(world, filter);
+        self.count_query(built)
+    }
+
+    /// How many message rows match `filter`, without paging.
+    pub fn count_messages(&self, world: &str, filter: &Filter) -> Result<i64, StoreError> {
+        let built = count_message_sql(world, filter);
+        self.count_query(built)
+    }
+
+    /// How many session rows match `filter`, without paging.
+    pub fn count_sessions(&self, filter: &Filter) -> Result<i64, StoreError> {
+        let built = count_session_sql(filter);
+        self.count_query(built)
+    }
+
+    /// How many username rows match `filter`, without paging.
+    pub fn count_usernames(&self, filter: &Filter) -> Result<i64, StoreError> {
+        let built = count_username_sql(filter);
+        self.count_query(built)
+    }
+
+    fn count_query(&self, built: BlockSql) -> Result<i64, StoreError> {
         let mut statement = self.conn.prepare(&built.sql)?;
         Ok(statement.query_row(params_from_iter(built.params.iter()), |row| row.get(0))?)
     }
@@ -467,6 +508,23 @@ fn container_query_sql(
     limit: u32,
     offset: u32,
 ) -> (String, Vec<Value>) {
+    let (where_clause, mut params) = container_where(filter, world);
+    params.push(Value::Integer(i64::from(limit.max(1))));
+    params.push(Value::Integer(i64::from(offset)));
+    let sql = format!(
+        "{CONTAINER_SELECT}{CONTAINER_FROM} WHERE {where_clause} \
+         ORDER BY c.timestamp ASC, c.id ASC LIMIT ? OFFSET ?"
+    );
+    (sql, params)
+}
+
+fn count_container_sql(filter: &Filter, world: &str) -> BlockSql {
+    let (where_clause, params) = container_where(filter, world);
+    let sql = format!("SELECT COUNT(*){CONTAINER_FROM} WHERE {where_clause}");
+    BlockSql { sql, params }
+}
+
+fn container_where(filter: &Filter, world: &str) -> (String, Vec<Value>) {
     let mut conditions: Vec<String> = Vec::new();
     let mut params: Vec<Value> = Vec::new();
     if !filter.global {
@@ -565,13 +623,7 @@ fn container_query_sql(
     } else {
         conditions.join(" AND ")
     };
-    params.push(Value::Integer(i64::from(limit.max(1))));
-    params.push(Value::Integer(i64::from(offset)));
-    let sql = format!(
-        "{CONTAINER_SELECT}{CONTAINER_FROM} WHERE {where_clause} \
-         ORDER BY c.timestamp ASC, c.id ASC LIMIT ? OFFSET ?"
-    );
-    (sql, params)
+    (where_clause, params)
 }
 
 /// The table a filtered entity query reads: `entity_logs` joined back to its names.
@@ -587,6 +639,23 @@ const ENTITY_FROM: &str = " FROM entity_logs e \
 /// Spelled out here beside [`container_query_sql`] for the same reason: `query.rs` builds every
 /// other filtered query and is outside this change's files. Keep the two in step.
 fn entity_query_sql(filter: &Filter, world: &str, limit: u32, offset: u32) -> (String, Vec<Value>) {
+    let (where_clause, mut params) = entity_where(filter, world);
+    params.push(Value::Integer(i64::from(limit.max(1))));
+    params.push(Value::Integer(i64::from(offset)));
+    let sql = format!(
+        "{ENTITY_SELECT}{ENTITY_FROM} WHERE {where_clause} \
+         ORDER BY e.timestamp ASC, e.id ASC LIMIT ? OFFSET ?"
+    );
+    (sql, params)
+}
+
+fn count_entity_sql(filter: &Filter, world: &str) -> BlockSql {
+    let (where_clause, params) = entity_where(filter, world);
+    let sql = format!("SELECT COUNT(*){ENTITY_FROM} WHERE {where_clause}");
+    BlockSql { sql, params }
+}
+
+fn entity_where(filter: &Filter, world: &str) -> (String, Vec<Value>) {
     let mut conditions: Vec<String> = Vec::new();
     let mut params: Vec<Value> = Vec::new();
     if !filter.global {
@@ -671,13 +740,7 @@ fn entity_query_sql(filter: &Filter, world: &str, limit: u32, offset: u32) -> (S
     } else {
         conditions.join(" AND ")
     };
-    params.push(Value::Integer(i64::from(limit.max(1))));
-    params.push(Value::Integer(i64::from(offset)));
-    let sql = format!(
-        "{ENTITY_SELECT}{ENTITY_FROM} WHERE {where_clause} \
-         ORDER BY e.timestamp ASC, e.id ASC LIMIT ? OFFSET ?"
-    );
-    (sql, params)
+    (where_clause, params)
 }
 
 /// One `?` per value, for an `IN (...)` list.
