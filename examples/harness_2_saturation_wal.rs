@@ -404,6 +404,7 @@ fn stage_wal_checkpoint_starvation(dir: &TempDir) {
     max_wal_bytes = max_wal_bytes.max(file_size(&wal_file));
     let reader_result = reader_handle.join().expect("join reader thread");
     let stats_after = service.stats();
+    let written_delta = stats_after.written - stats_before.written;
 
     let mut lock_busy_errors = 0usize;
     let mut purge_error: Option<String> = None;
@@ -472,6 +473,7 @@ fn stage_wal_checkpoint_starvation(dir: &TempDir) {
     );
     println!("concurrent_writes_attempted: {CONCURRENT_WRITES}");
     println!("concurrent_writes_queued: {write_queued}");
+    println!("concurrent_writes_written: {written_delta}");
     println!("concurrent_writes_dropped: {write_dropped}");
     println!("concurrent_writes_closed: {write_closed}");
     println!("reader_snapshot_rows: {reader_count}");
@@ -493,7 +495,12 @@ fn stage_wal_checkpoint_starvation(dir: &TempDir) {
     assert!(purge_error.is_none(), "stage error: {purge_error:?}");
     assert_eq!(purge_removed, PURGE_ROWS, "purge rows deleted");
     assert_eq!(reader_count, SEED_ROWS as i64, "reader snapshot count");
+    assert_eq!(write_dropped, 0, "concurrent writes dropped");
     assert_eq!(write_closed, 0, "pipeline closed during concurrent writes");
+    assert_eq!(
+        written_delta, CONCURRENT_WRITES as u64,
+        "all concurrent writes persisted"
+    );
     assert_eq!(failed_batches, 0, "pipeline failed batches");
     assert_eq!(lock_busy_errors, 0, "SQLITE_BUSY/lock errors");
     assert!(

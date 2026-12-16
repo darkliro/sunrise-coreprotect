@@ -221,44 +221,35 @@ impl SqliteStore {
             return Ok(0);
         }
         self.verify_lock()?;
-        let columns = spec.columns.join(", ");
-        let placeholders = vec!["?"; ids.len()].join(", ");
-        let flag = state.code();
-        let target = ids.len() + 2;
         let tx = self.conn.unchecked_transaction()?;
-        let copied = {
-            let sql = format!(
-                "INSERT INTO {mirror} ({columns}, rollback_id, original_id) \
-                 SELECT {columns}, ?1, id FROM {source} \
-                 WHERE id IN ({placeholders}) AND rolled_back <> ?{target}",
-                mirror = spec.mirror,
-                source = spec.source,
-            );
-            let mut values = Vec::with_capacity(ids.len() + 2);
-            values.push(Value::Integer(rollback_id));
-            values.extend(ids.iter().copied().map(Value::Integer));
-            values.push(Value::Integer(flag));
-            tx.execute(&sql, params_from_iter(values.iter()))?
+        let copied = apply_rollback_state_in_tx(&tx, rollback_id, &spec, ids, state.code())?;
+        tx.commit()?;
+        Ok(copied)
+    }
+
+    /// Mirror/flag one rollback slice and record its job progress in a single transaction.
+    pub fn apply_rollback_state_and_job_progress(
+        &self,
+        rollback_id: RecordId,
+        table: Table,
+        ids: &[RecordId],
+        state: RollbackState,
+        job_id: RecordId,
+        applied_rows: i64,
+    ) -> Result<usize, StoreError> {
+        self.verify_lock()?;
+        let tx = self.conn.unchecked_transaction()?;
+        let copied = match mirror_spec(table) {
+            Some(spec) if !ids.is_empty() => {
+                apply_rollback_state_in_tx(&tx, rollback_id, &spec, ids, state.code())?
+            }
+            _ => 0,
         };
-        {
-            let sql = format!(
-                "UPDATE {source} SET rolled_back = ?1 WHERE id IN ({placeholders}) \
-                 AND id IN (SELECT original_id FROM {mirror} WHERE rollback_id = ?{target})",
-                source = spec.source,
-                mirror = spec.mirror,
-            );
-            let mut values = Vec::with_capacity(ids.len() + 2);
-            values.push(Value::Integer(flag));
-            values.extend(ids.iter().copied().map(Value::Integer));
-            values.push(Value::Integer(rollback_id));
-            tx.execute(&sql, params_from_iter(values.iter()))?;
-        }
-        if copied > 0 {
-            tx.execute(
-                "UPDATE rollbacks SET rows = rows + ?1 WHERE id = ?2",
-                params![copied as i64, rollback_id],
-            )?;
-        }
+        tx.execute(
+            "UPDATE rollback_jobs SET applied_rows = ?1, updated_at = ?2 \
+             WHERE id = ?3 AND status = 'running'",
+            params![applied_rows, unix_now(), job_id],
+        )?;
         tx.commit()?;
         Ok(copied)
     }
@@ -530,6 +521,52 @@ impl SqliteStore {
         }
         Ok(jobs)
     }
+}
+
+fn apply_rollback_state_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    rollback_id: RecordId,
+    spec: &MirrorSpec,
+    ids: &[RecordId],
+    flag: i64,
+) -> Result<usize, StoreError> {
+    let columns = spec.columns.join(", ");
+    let placeholders = vec!["?"; ids.len()].join(", ");
+    let target = ids.len() + 2;
+    let copied = {
+        let sql = format!(
+            "INSERT INTO {mirror} ({columns}, rollback_id, original_id) \
+             SELECT {columns}, ?1, id FROM {source} \
+             WHERE id IN ({placeholders}) AND rolled_back <> ?{target}",
+            mirror = spec.mirror,
+            source = spec.source,
+        );
+        let mut values = Vec::with_capacity(ids.len() + 2);
+        values.push(Value::Integer(rollback_id));
+        values.extend(ids.iter().copied().map(Value::Integer));
+        values.push(Value::Integer(flag));
+        tx.execute(&sql, params_from_iter(values.iter()))?
+    };
+    {
+        let sql = format!(
+            "UPDATE {source} SET rolled_back = ?1 WHERE id IN ({placeholders}) \
+             AND id IN (SELECT original_id FROM {mirror} WHERE rollback_id = ?{target})",
+            source = spec.source,
+            mirror = spec.mirror,
+        );
+        let mut values = Vec::with_capacity(ids.len() + 2);
+        values.push(Value::Integer(flag));
+        values.extend(ids.iter().copied().map(Value::Integer));
+        values.push(Value::Integer(rollback_id));
+        tx.execute(&sql, params_from_iter(values.iter()))?;
+    }
+    if copied > 0 {
+        tx.execute(
+            "UPDATE rollbacks SET rows = rows + ?1 WHERE id = ?2",
+            params![copied as i64, rollback_id],
+        )?;
+    }
+    Ok(copied)
 }
 
 /// Decode one `entity_rolled_back` row: the same columns as [`super::read`]'s decoder, whose

@@ -5,16 +5,16 @@
 //! blocking work (SQLite queries, world writes) happens on the caller's thread, never inside the
 //! logger's worker.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
-use sunrise_plugin_sdk::actor::CommandActor;
+use sunrise_plugin_sdk::actor::{CommandActor, MessageSink};
 use sunrise_plugin_sdk::block_data::BlockEntityData;
 use sunrise_plugin_sdk::capabilities::{BatchHost, BatchOptions, BatchOwner, BatchRegion};
 use sunrise_plugin_sdk::command::{ArgSpec, CommandSpec};
@@ -38,11 +38,12 @@ use sunrise_plugin_sdk::world::{BlockState, WorldUuid};
 use sunrise_plugin_sdk::world_services::BoundingBox;
 
 use crate::blacklist::{Blacklist, BlacklistEntry};
-use crate::config::CoreProtectConfig;
+use crate::config::{CoreProtectConfig, Node};
 use crate::inspect::{Click, Face, Inspector, Lookup, action_label, format_row, inspect_target};
+use crate::permissions::{Levels, apply_grants};
 use crate::pipeline::{LogPipeline, PipelineError, PipelineSnapshot, PushOutcome, StoreResult};
-use crate::query::{Filter, LookupCounts, Order};
-use crate::rollback::{ActiveRollbackJob, Direction, PREVIEW_TTL, RollbackPlan};
+use crate::query::{Filter, Flags, LookupCounts, Order, RadiusFilter, parse_query};
+use crate::rollback::{ActiveRollbackJob, Direction, PREVIEW_TTL};
 use crate::store::java_import::{JavaImportStats, import_java_coreprotect_db};
 use crate::store::{
     BlockRow, ContainerRow, EntityRow, ItemRow, RollbackInfo, RollbackRows, RollbackState,
@@ -62,6 +63,21 @@ pub const LEGACY_DATABASE_DIR: &str = "suntps";
 
 /// Hard cap on rows a `/co rollback` or `/co restore` plan may materialize in memory.
 pub const MAX_ROLLBACK_PLAN_ROWS: usize = 250_000;
+
+/// Wall-clock budget for one rollback job tick, in addition to the block count cap.
+const MAX_ROLLBACK_TICK_BUDGET: Duration = Duration::from_millis(8);
+const ROLLBACK_WRITE_CHUNK: usize = 64;
+const SMALL_DATABASE_PLANNING_GRACE: Duration = Duration::from_millis(50);
+const LARGE_DATABASE_PLANNING_GRACE: Duration = Duration::from_millis(2);
+const LARGE_DATABASE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// A `/co rollback` or `/co restore` query running on a background planning thread.
+struct PendingPlan {
+    player: String,
+    direction: Direction,
+    receiver: Receiver<Result<PendingRollback, String>>,
+    silent: bool,
+}
 
 /// Refuse a rollback/restore plan that would materialize more than [`MAX_ROLLBACK_PLAN_ROWS`].
 pub fn ensure_rollback_plan_within_limit(total: usize) -> Result<(), String> {
@@ -173,6 +189,8 @@ pub struct CoreProtectService {
     effect_owner: Mutex<Option<EffectOwner>>,
     world_uuids: Mutex<HashMap<String, WorldUuid>>,
     active_rollback_jobs: Mutex<Vec<ActiveRollbackJob>>,
+    pending_plans: Mutex<Vec<PendingPlan>>,
+    aux_store: Mutex<Option<SqliteStore>>,
 }
 
 /// The blacklist lookup one event resolves to, shared by the server-bus and direct funnels.
@@ -281,6 +299,8 @@ impl CoreProtectService {
             effect_owner: Mutex::new(None),
             world_uuids: Mutex::new(HashMap::new()),
             active_rollback_jobs: Mutex::new(Vec::new()),
+            pending_plans: Mutex::new(Vec::new()),
+            aux_store: Mutex::new(None),
         }
     }
 
@@ -312,19 +332,39 @@ impl CoreProtectService {
         &self,
         operation: impl FnOnce(&SqliteStore) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
-        let store = if self.database == Path::new(":memory:") {
-            SqliteStore::open_in_memory()?
-        } else {
-            SqliteStore::open_with(
+        if self.database == Path::new(":memory:") {
+            let store = SqliteStore::open_in_memory()?;
+            return operation(&store);
+        }
+        let mut guard = Self::guard(&self.aux_store);
+        if guard.is_none() {
+            *guard = Some(SqliteStore::open_with(
                 &self.database,
                 StoreOptions {
                     wal: false,
                     database_lock: false,
                     checkpoint_seconds: 0,
                 },
-            )?
-        };
-        operation(&store)
+            )?);
+        }
+        let store = guard
+            .as_ref()
+            .ok_or(StoreError::Corrupt("auxiliary store unavailable"))?;
+        operation(store)
+    }
+
+    fn planning_grace(&self) -> Duration {
+        if self.database == Path::new(":memory:") {
+            return SMALL_DATABASE_PLANNING_GRACE;
+        }
+        let size = std::fs::metadata(&self.database)
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
+        if size > LARGE_DATABASE_BYTES {
+            LARGE_DATABASE_PLANNING_GRACE
+        } else {
+            SMALL_DATABASE_PLANNING_GRACE
+        }
     }
 
     fn persist_world_uuid(&self, world: &str, uuid: WorldUuid) -> Result<(), String> {
@@ -830,6 +870,8 @@ impl CoreProtectService {
         Self::guard(&self.previews).clear();
         Self::guard(self.pages.as_ref()).clear();
         Self::guard(&self.active_rollback_jobs).clear();
+        Self::guard(&self.pending_plans).clear();
+        Self::guard(&self.aux_store).take();
     }
 
     // -- inspector ---------------------------------------------------------
@@ -962,6 +1004,22 @@ impl CoreProtectService {
         entities: &[EntityRow],
         items: &[ItemRow],
     ) -> Result<(RecordId, AppliedCounts), String> {
+        self.apply_move_with_deadline(
+            server, user, direction, blocks, containers, entities, items, None,
+        )
+    }
+
+    fn apply_move_with_deadline(
+        &self,
+        server: &mut dyn ServerContext,
+        user: &str,
+        direction: Direction,
+        blocks: &[BlockRow],
+        containers: &[ContainerRow],
+        entities: &[EntityRow],
+        items: &[ItemRow],
+        deadline: Option<Instant>,
+    ) -> Result<(RecordId, AppliedCounts), String> {
         let total_rows = blocks
             .len()
             .saturating_add(containers.len())
@@ -984,18 +1042,24 @@ impl CoreProtectService {
         let defer = plan_exceeds_budget(&config, blocks);
         if defer {
             let mut remaining = blocks.to_vec();
-            let applied_blocks =
-                match apply_blocks_budget(self, server, direction, &mut remaining, Some(1)) {
-                    Ok(applied) => applied,
-                    Err((partial, error)) => {
-                        return Err(self.discard_or_flag_failed_move(
-                            rollback_id,
-                            state,
-                            &partial,
-                            error,
-                        ));
-                    }
-                };
+            let applied_blocks = match apply_blocks_budget(
+                self,
+                server,
+                direction,
+                &mut remaining,
+                Some(1),
+                deadline,
+            ) {
+                Ok(applied) => applied,
+                Err((partial, error)) => {
+                    return Err(self.discard_or_flag_failed_move(
+                        rollback_id,
+                        state,
+                        &partial,
+                        error,
+                    ));
+                }
+            };
             let applied = AppliedWorld {
                 blocks: applied_blocks,
                 containers: apply_containers(self, server, direction, containers),
@@ -1028,8 +1092,9 @@ impl CoreProtectService {
             self.emit_move_feedback(server, user, direction, blocks);
             return Ok((rollback_id, counts));
         }
-        let applied = match self.apply_world(server, direction, blocks, containers, entities, items)
-        {
+        let applied = match self.apply_world(
+            server, direction, blocks, containers, entities, items, deadline,
+        ) {
             Ok(applied) => applied,
             Err((blocks, error)) => {
                 return Err(self.discard_or_flag_failed_move(rollback_id, state, &blocks, error));
@@ -1168,17 +1233,49 @@ impl CoreProtectService {
             .map_err(|error| error.to_string())
     }
 
+    /// Number of rollback/restore plans still running on a background planning thread.
+    pub fn pending_plan_count(&self) -> usize {
+        Self::guard(&self.pending_plans).len()
+    }
+
+    /// Block until every pending planning query finishes and start its first apply slice.
+    pub fn wait_for_pending_plans(&self, server: &mut dyn ServerContext) {
+        loop {
+            let pending = {
+                let mut guard = Self::guard(&self.pending_plans);
+                if guard.is_empty() {
+                    return;
+                }
+                std::mem::take(&mut *guard)
+            };
+            let mut keep = Vec::new();
+            for plan in pending {
+                match plan.receiver.recv_timeout(Duration::from_secs(30)) {
+                    Ok(result) => self.finish_planned_move(server, &plan, result, None),
+                    Err(RecvTimeoutError::Timeout) => keep.push(plan),
+                    Err(RecvTimeoutError::Disconnected) => self.finish_planned_move(
+                        server,
+                        &plan,
+                        Err("planning worker disconnected".to_owned()),
+                        None,
+                    ),
+                }
+            }
+            if !keep.is_empty() {
+                Self::guard(&self.pending_plans).extend(keep);
+            }
+        }
+    }
+
     pub fn tick_rollback_jobs(&self, server: &mut dyn ServerContext) {
+        let deadline = Instant::now() + MAX_ROLLBACK_TICK_BUDGET;
         let jobs = {
             let mut guard = Self::guard(&self.active_rollback_jobs);
             std::mem::take(&mut *guard)
         };
-        if jobs.is_empty() {
-            return;
-        }
         let mut keep = Vec::new();
         for mut job in jobs {
-            match self.advance_rollback_job(server, &mut job) {
+            match self.advance_rollback_job(server, &mut job, Some(deadline)) {
                 Ok(true) => {}
                 Ok(false) => keep.push(job),
                 Err(error) => {
@@ -1193,12 +1290,102 @@ impl CoreProtectService {
         if !keep.is_empty() {
             Self::guard(&self.active_rollback_jobs).extend(keep);
         }
+        self.poll_pending_plans(server, Some(deadline));
+    }
+
+    fn poll_pending_plans(&self, server: &mut dyn ServerContext, deadline: Option<Instant>) {
+        let pending = {
+            let mut guard = Self::guard(&self.pending_plans);
+            if guard.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *guard)
+        };
+        let mut keep = Vec::new();
+        for plan in pending {
+            match plan.receiver.try_recv() {
+                Ok(result) => self.finish_planned_move(server, &plan, result, deadline),
+                Err(TryRecvError::Empty) => keep.push(plan),
+                Err(TryRecvError::Disconnected) => self.finish_planned_move(
+                    server,
+                    &plan,
+                    Err("planning worker disconnected".to_owned()),
+                    deadline,
+                ),
+            }
+        }
+        if !keep.is_empty() {
+            Self::guard(&self.pending_plans).extend(keep);
+        }
+    }
+
+    fn finish_planned_move(
+        &self,
+        server: &mut dyn ServerContext,
+        plan: &PendingPlan,
+        result: Result<PendingRollback, String>,
+        deadline: Option<Instant>,
+    ) {
+        let verb = match plan.direction {
+            Direction::Rollback => "rollback",
+            Direction::Restore => "restore",
+        };
+        let pending = match result {
+            Ok(pending) => pending,
+            Err(error) => {
+                server.logger().warn(
+                    PLUGIN_NAME,
+                    &format!("async {verb} planning for {} failed: {error}", plan.player),
+                );
+                return;
+            }
+        };
+        if pending.total_rows() == 0 {
+            if !plan.silent {
+                server.logger().info(
+                    PLUGIN_NAME,
+                    &format!("async {verb} for {} matched no rows", plan.player),
+                );
+            }
+            return;
+        }
+        match self.apply_move_with_deadline(
+            server,
+            &plan.player,
+            plan.direction,
+            &pending.blocks,
+            &pending.containers,
+            &pending.entities,
+            &pending.items,
+            deadline,
+        ) {
+            Ok((id, counts)) => {
+                if !plan.silent {
+                    server.logger().info(
+                        PLUGIN_NAME,
+                        &format!(
+                            "async {verb} for {} started [rollback #{id}]: {} row(s), {} block(s)",
+                            plan.player,
+                            counts.total(),
+                            counts.blocks
+                        ),
+                    );
+                }
+            }
+            Err(error) => {
+                server.logger().warn(
+                    PLUGIN_NAME,
+                    &format!("async {verb} for {} failed: {error}", plan.player),
+                );
+            }
+        }
     }
 
     fn advance_rollback_job(
         &self,
         server: &mut dyn ServerContext,
         job: &mut ActiveRollbackJob,
+        deadline: Option<Instant>,
     ) -> Result<bool, String> {
         if job.is_complete() {
             self.finish_job_row(job.job_id)?;
@@ -1210,31 +1397,32 @@ impl CoreProtectService {
             job.direction,
             &mut job.remaining_blocks,
             Some(1),
+            deadline,
         ) {
             Ok(applied) => applied,
             Err((partial, error)) => {
                 if !partial.ids.is_empty() {
-                    let _ = self.flag(
-                        job.rollback_id,
-                        crate::types::Table::Block,
-                        partial.ids.iter().copied(),
-                        job.state,
-                    );
                     job.applied_rows += partial.ids.len();
-                    let _ = self.update_job_progress_row(job.job_id, job.applied_rows as i64);
+                    let _ = self.flag_block_batch_with_progress(
+                        job.job_id,
+                        job.rollback_id,
+                        &partial.ids,
+                        job.state,
+                        job.applied_rows,
+                    );
                 }
                 return Err(error);
             }
         };
         if !applied.ids.is_empty() {
-            self.flag(
-                job.rollback_id,
-                crate::types::Table::Block,
-                applied.ids.iter().copied(),
-                job.state,
-            )?;
             job.applied_rows += applied.ids.len();
-            self.update_job_progress_row(job.job_id, job.applied_rows as i64)?;
+            self.flag_block_batch_with_progress(
+                job.job_id,
+                job.rollback_id,
+                &applied.ids,
+                job.state,
+                job.applied_rows,
+            )?;
         }
         if job.is_complete() {
             self.finish_job_row(job.job_id)?;
@@ -1242,6 +1430,37 @@ impl CoreProtectService {
         } else {
             Ok(false)
         }
+    }
+
+    fn flag_block_batch_with_progress(
+        &self,
+        job_id: RecordId,
+        rollback_id: RecordId,
+        ids: &[RecordId],
+        state: RollbackState,
+        applied_rows: usize,
+    ) -> Result<(), String> {
+        if self.database == Path::new(":memory:") {
+            self.flag(
+                rollback_id,
+                crate::types::Table::Block,
+                ids.iter().copied(),
+                state,
+            )?;
+            return self.update_job_progress_row(job_id, applied_rows as i64);
+        }
+        self.with_aux_store(|store| {
+            store.apply_rollback_state_and_job_progress(
+                rollback_id,
+                crate::types::Table::Block,
+                ids,
+                state,
+                job_id,
+                applied_rows as i64,
+            )
+        })
+        .map(|_| ())
+        .map_err(|error| error.to_string())
     }
 
     fn recover_stale_rollback_jobs(&self) -> Result<usize, String> {
@@ -1259,6 +1478,12 @@ impl CoreProtectService {
     }
 
     pub fn cancel_active_rollback(&self, user_name: &str) -> Result<usize, String> {
+        let pending_cancelled = {
+            let mut guard = Self::guard(&self.pending_plans);
+            let before = guard.len();
+            guard.retain(|plan| !plan.player.trim().eq_ignore_ascii_case(user_name.trim()));
+            before - guard.len()
+        };
         let cancelled = {
             let mut guard = Self::guard(&self.active_rollback_jobs);
             let jobs = std::mem::take(&mut *guard);
@@ -1267,7 +1492,7 @@ impl CoreProtectService {
             *guard = kept;
             cancelled
         };
-        let count = cancelled.len();
+        let count = cancelled.len() + pending_cancelled;
         for job in cancelled {
             self.cancel_job_row(job.job_id)?;
         }
@@ -1275,6 +1500,7 @@ impl CoreProtectService {
     }
 
     fn cancel_all_active_rollbacks(&self) {
+        Self::guard(&self.pending_plans).clear();
         let jobs = {
             let mut guard = Self::guard(&self.active_rollback_jobs);
             std::mem::take(&mut *guard)
@@ -1321,10 +1547,15 @@ impl CoreProtectService {
         if ids.is_empty() {
             return Ok(());
         }
-        self.with_pipeline(|pipeline| {
-            pipeline.apply_rollback_state(rollback_id, table, ids, state)
-        })
-        .map_err(|error| error.to_string())?;
+        if self.database == Path::new(":memory:") {
+            self.with_pipeline(|pipeline| {
+                pipeline.apply_rollback_state(rollback_id, table, ids, state)
+            })
+            .map_err(|error| error.to_string())?;
+            return Ok(());
+        }
+        self.with_aux_store(|store| store.apply_rollback_state(rollback_id, table, &ids, state))
+            .map_err(|error| error.to_string())?;
         Ok(())
     }
 
@@ -1386,6 +1617,7 @@ impl CoreProtectService {
                 &rows.containers,
                 &rows.entities,
                 &rows.items,
+                None,
             )
             .map_err(|(_, error)| error)?;
         let counts = applied.counts(chunks(&rows.blocks));
@@ -1407,13 +1639,14 @@ impl CoreProtectService {
         containers: &[ContainerRow],
         entities: &[EntityRow],
         items: &[ItemRow],
+        deadline: Option<Instant>,
     ) -> Result<AppliedWorld, (AppliedIds, String)> {
         if let Err(error) =
             self.prevalidate_move_worlds(server, blocks, containers, entities, items)
         {
             return Err((AppliedIds::default(), error));
         }
-        let blocks = apply_blocks(self, server, direction, blocks)?;
+        let blocks = apply_blocks(self, server, direction, blocks, deadline)?;
         Ok(AppliedWorld {
             blocks,
             containers: apply_containers(self, server, direction, containers),
@@ -1535,9 +1768,10 @@ fn apply_blocks(
     server: &mut dyn ServerContext,
     direction: Direction,
     rows: &[BlockRow],
+    deadline: Option<Instant>,
 ) -> Result<AppliedIds, (AppliedIds, String)> {
     let mut remaining = rows.to_vec();
-    apply_blocks_budget(service, server, direction, &mut remaining, None)
+    apply_blocks_budget(service, server, direction, &mut remaining, None, deadline)
 }
 
 fn apply_blocks_budget(
@@ -1546,6 +1780,7 @@ fn apply_blocks_budget(
     direction: Direction,
     rows: &mut Vec<BlockRow>,
     max_batches: Option<usize>,
+    deadline: Option<Instant>,
 ) -> Result<AppliedIds, (AppliedIds, String)> {
     let mut applied = AppliedIds::default();
     let mut worlds: Vec<String> = Vec::new();
@@ -1564,8 +1799,12 @@ fn apply_blocks_budget(
     let batch_owner = service.batch_owner();
     let config = service.config();
     let mut batches = 0usize;
+    let mut made_progress = false;
     while let Some(first) = rows.first() {
         if max_batches.is_some_and(|limit| batches >= limit) {
+            break;
+        }
+        if made_progress && deadline.is_some_and(|limit| Instant::now() >= limit) {
             break;
         }
         let world = first.world.clone();
@@ -1573,52 +1812,84 @@ fn apply_blocks_budget(
             rows.retain(|row| row.world != world);
             continue;
         };
-        let group: Vec<BlockRow> = rows
-            .iter()
-            .filter(|row| row.world == world)
-            .cloned()
-            .collect();
         let budget = rollback_budget(&config, &world);
-        let mut plan = RollbackPlan::from_rows(&group, direction);
-        let steps = plan.take(budget);
-        if steps.is_empty() {
+        let mut grouped: std::collections::BTreeMap<(i32, i32), Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (index, row) in rows.iter().enumerate() {
+            if row.world == world {
+                grouped.entry(row.pos.chunk()).or_default().push(index);
+            }
+        }
+        let mut slice = Vec::with_capacity(budget.min(rows.len()));
+        for indices in grouped.into_values() {
+            for index in indices {
+                slice.push(index);
+                if slice.len() >= budget {
+                    break;
+                }
+            }
+            if slice.len() >= budget {
+                break;
+            }
+        }
+        if slice.is_empty() {
             rows.retain(|row| row.world != world);
             continue;
         }
-        let consumed: Vec<RecordId> = steps.iter().map(|step| step.record).collect();
-        rows.retain(|row| !consumed.contains(&row.id));
-        applied.attempted += steps.len();
-        let staged: Vec<(RecordId, BlockPos, BlockState)> = steps
-            .iter()
-            .filter_map(|step| {
-                let state = match step.target.as_deref() {
+        batches += 1;
+        let mut consumed = HashSet::new();
+        let mut slice_pos = 0usize;
+        while slice_pos < slice.len() {
+            if made_progress && deadline.is_some_and(|limit| Instant::now() >= limit) {
+                break;
+            }
+            let chunk_end = (slice_pos + ROLLBACK_WRITE_CHUNK).min(slice.len());
+            let chunk_indices = &slice[slice_pos..chunk_end];
+            let mut staged: Vec<(RecordId, BlockPos, BlockState)> =
+                Vec::with_capacity(chunk_indices.len());
+            for &index in chunk_indices {
+                let row = &rows[index];
+                consumed.insert(row.id);
+                let target = match direction {
+                    Direction::Rollback => row.old_mat.as_deref(),
+                    Direction::Restore => row.new_mat.as_deref(),
+                };
+                let state = match target {
                     Some(material) => match MaterialId::parse(material) {
                         Ok(material) => BlockState::new(material),
-                        Err(_) => return None,
+                        Err(_) => continue,
                     },
                     None => BlockState::air(),
                 };
-                let pos = BlockPos::new(step.pos.x, step.pos.y, step.pos.z);
-                Some((step.record, pos, state))
-            })
-            .collect();
-        batches += 1;
-        if staged.is_empty() {
-            continue;
-        }
-        if let Some(owner) = batch_owner.as_ref() {
-            if server.batch_host().is_none() {
-                return Err((
-                    applied,
-                    "rollback batch failed: host disappeared mid-rollback".to_owned(),
+                staged.push((
+                    row.id,
+                    BlockPos::new(row.pos.x, row.pos.y, row.pos.z),
+                    state,
                 ));
             }
-            if let Err(error) = apply_batch(server, owner, &world_id, &staged, &mut applied) {
-                return Err((applied, error));
+            applied.attempted += chunk_indices.len();
+            if !staged.is_empty() {
+                if let Some(owner) = batch_owner.as_ref() {
+                    if server.batch_host().is_none() {
+                        return Err((
+                            applied,
+                            "rollback batch failed: host disappeared mid-rollback".to_owned(),
+                        ));
+                    }
+                    if let Err(error) = apply_batch(server, owner, &world_id, &staged, &mut applied)
+                    {
+                        return Err((applied, error));
+                    }
+                } else {
+                    apply_direct(server, &world_id, &staged, &mut applied);
+                }
             }
-            continue;
+            made_progress = true;
+            slice_pos = chunk_end;
         }
-        apply_direct(server, &world_id, &staged, &mut applied);
+        if !consumed.is_empty() {
+            rows.retain(|row| !consumed.contains(&row.id));
+        }
     }
     Ok(applied)
 }
@@ -2342,6 +2613,304 @@ pub fn command_spec() -> CommandSpec {
         ))
 }
 
+fn change_direction_for(raw: &str) -> Option<Direction> {
+    match raw.to_ascii_lowercase().as_str() {
+        "rollback" | "rb" => Some(Direction::Rollback),
+        "restore" | "rs" => Some(Direction::Restore),
+        _ => None,
+    }
+}
+
+fn staff_level_for(actor: &CommandActor, server: &mut dyn ServerContext) -> Option<u8> {
+    let id = actor.player_id()?;
+    let mut op = false;
+    server.with_player(id, &mut |player| op = player.is_op());
+    Some(if op { 4 } else { 0 })
+}
+
+fn permitted_for(
+    service: &CoreProtectService,
+    actor: &CommandActor,
+    server: &mut dyn ServerContext,
+    node: Node,
+) -> bool {
+    if actor.is_console() {
+        return true;
+    }
+    let permission = format!("coreprotect.{}", node.key());
+    if actor.has_permission(server.permissions(), &permission) {
+        return true;
+    }
+    let config = service.config();
+    let staff = staff_level_for(actor, server);
+    let levels = Levels::resolve(&config.permissions, staff);
+    match staff {
+        Some(level) if level >= 4 => levels.allows(node),
+        Some(_) => config.permissions.level_for(node).is_some() && levels.allows(node),
+        None => false,
+    }
+}
+
+fn apply_area_for(
+    _service: &CoreProtectService,
+    actor: &CommandActor,
+    filter: &mut Filter,
+    rest: &str,
+    config: &CoreProtectConfig,
+    sink: &mut dyn MessageSink,
+) -> Result<(), CommandResult> {
+    let explicit = rest.split_whitespace().any(|token| {
+        let lower = token.to_ascii_lowercase();
+        lower.starts_with("r:") || lower.starts_with("radius:")
+    });
+    if explicit {
+        if let Some(area) = filter.radius
+            && config.max_radius > 0
+            && area.radius > config.max_radius
+        {
+            sink.send_message(&format!(
+                "Radius {} exceeds the configured maximum of {}.",
+                area.radius, config.max_radius
+            ));
+            return Err(CommandResult::Usage(
+                "/co lookup|rollback|restore ... (radius at most the configured maximum)"
+                    .to_owned(),
+            ));
+        }
+        return Ok(());
+    }
+    if filter.global {
+        return Ok(());
+    }
+    if let Some(area) = filter.radius.as_mut() {
+        area.radius = config.default_radius;
+        return Ok(());
+    }
+    let Some(location) = actor.location() else {
+        return Ok(());
+    };
+    let pos = location.block_pos();
+    filter.radius = Some(RadiusFilter {
+        center: Position::new(pos.x, pos.y, pos.z),
+        radius: config.default_radius,
+        height: None,
+    });
+    Ok(())
+}
+
+fn query_all_paged<T>(
+    mut fetch: impl FnMut(u32, u32) -> Result<Vec<T>, StoreError>,
+) -> Result<Vec<T>, String> {
+    const PAGE: u32 = 1_000;
+    let mut all = Vec::new();
+    let mut offset = 0u32;
+    loop {
+        let batch = fetch(PAGE, offset).map_err(|error| error.to_string())?;
+        let count = u32::try_from(batch.len()).unwrap_or(u32::MAX);
+        all.extend(batch);
+        if count < PAGE {
+            return Ok(all);
+        }
+        offset = offset.saturating_add(count);
+    }
+}
+
+fn plan_rollback_rows(
+    service: &CoreProtectService,
+    world: &str,
+    order: Order,
+    block_filter: Filter,
+    container_filter: Filter,
+    entity_filter: Filter,
+    item_filter: Filter,
+    player: String,
+    direction: Direction,
+    created: Timestamp,
+) -> Result<PendingRollback, String> {
+    let blocks = query_all_paged(|limit, offset| {
+        service.blocks(world, block_filter.clone(), order, limit, offset)
+    })?;
+    let containers = query_all_paged(|limit, offset| {
+        service.containers(world, container_filter.clone(), limit, offset)
+    })?;
+    let entities = query_all_paged(|limit, offset| {
+        service.entities(world, entity_filter.clone(), limit, offset)
+    })?;
+    let items = query_all_paged(|limit, offset| {
+        service.items(world, item_filter.clone(), order, limit, offset)
+    })?;
+    Ok(PendingRollback {
+        player,
+        direction,
+        created,
+        blocks,
+        containers,
+        entities,
+        items,
+    })
+}
+
+fn apply_planned_move_sync(
+    service: &CoreProtectService,
+    server: &mut dyn ServerContext,
+    sink: &mut dyn MessageSink,
+    flags: Flags,
+    pending: PendingRollback,
+) -> CommandResult {
+    if pending.total_rows() == 0 {
+        sink.send_message("No rows matched.");
+        return CommandResult::Ok(None);
+    }
+    let direction = pending.direction;
+    let (id, counts) = match service.apply_move(
+        server,
+        &pending.player,
+        direction,
+        &pending.blocks,
+        &pending.containers,
+        &pending.entities,
+        &pending.items,
+    ) {
+        Ok(result) => result,
+        Err(error) => {
+            sink.send_message(&format!("Apply failed: {error}"));
+            return CommandResult::Error(error);
+        }
+    };
+    let verb = match direction {
+        Direction::Rollback => "Rolled back",
+        Direction::Restore => "Restored",
+    };
+    let partial = if counts.failed() > 0 {
+        format!(
+            " WARNING: applied {} of {} row(s); the rest could not be written.",
+            counts.total(),
+            counts.attempted
+        )
+    } else {
+        String::new()
+    };
+    if !flags.silent {
+        sink.send_message(&format!(
+            "{verb} {} row(s) in {} chunk(s) [rollback #{id}]: {} block(s), {} container(s), {} entity(ies), {} item(s). Use /co undo within the session to revert.{partial}",
+            counts.total(),
+            counts.chunks,
+            counts.blocks,
+            counts.containers,
+            counts.entities,
+            counts.items
+        ));
+    }
+    CommandResult::Ok(None)
+}
+
+fn async_change_command(
+    service: &Arc<CoreProtectService>,
+    actor: &CommandActor,
+    args: &[String],
+    server: &mut dyn ServerContext,
+    sink: &mut dyn MessageSink,
+) -> Option<CommandResult> {
+    let line = args.join(" ");
+    let mut tokens = line.split_whitespace();
+    let raw = tokens.next()?;
+    let direction = change_direction_for(raw)?;
+    let rest_line = tokens.collect::<Vec<_>>().join(" ");
+    let node = match direction {
+        Direction::Rollback => Node::Rollback,
+        Direction::Restore => Node::Restore,
+    };
+    if !permitted_for(service, actor, server, node) {
+        let message = format!("You do not have permission to run /co {}", node.key());
+        sink.send_message(&message);
+        return Some(CommandResult::Denied(message));
+    }
+    let created = unix_now();
+    let parsed = match parse_query(&rest_line, created) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            sink.send_message(&format!("Bad filter: {error}"));
+            return Some(CommandResult::Usage(
+                "/co rollback|restore <filters> [#preview]".to_owned(),
+            ));
+        }
+    };
+    let flags = parsed.flags;
+    if flags.preview {
+        return None;
+    }
+    let mut filter = parsed.filter;
+    let config = service.config();
+    let staff = staff_level_for(actor, server);
+    let levels = Levels::resolve(&config.permissions, staff);
+    if let Err(family) = apply_grants(&mut filter, levels, staff) {
+        let message = format!(
+            "You do not have permission to read the {} family",
+            family.keyword()
+        );
+        sink.send_message(&message);
+        return Some(CommandResult::Denied(message));
+    }
+    if let Err(result) = apply_area_for(service, actor, &mut filter, &rest_line, &config, sink) {
+        return Some(result);
+    }
+    let world = actor_world(actor, server, &filter);
+    let order = match direction {
+        Direction::Rollback => Order::NewestFirst,
+        Direction::Restore => Order::OldestFirst,
+    };
+    let player = actor.name().to_owned();
+    let block_filter = filter.clone();
+    let container_filter = filter.clone();
+    let entity_filter = filter.clone();
+    let item_filter = filter;
+    let worker_service = Arc::clone(service);
+    let (sender, receiver) = mpsc::channel();
+    let worker_player = player.clone();
+    std::thread::spawn(move || {
+        let result = plan_rollback_rows(
+            &worker_service,
+            &world,
+            order,
+            block_filter,
+            container_filter,
+            entity_filter,
+            item_filter,
+            worker_player,
+            direction,
+            created,
+        );
+        let _ = sender.send(result);
+    });
+    match receiver.recv_timeout(service.planning_grace()) {
+        Ok(Ok(pending)) => Some(apply_planned_move_sync(
+            service, server, sink, flags, pending,
+        )),
+        Ok(Err(error)) => {
+            sink.send_message(&format!("Query failed: {error}"));
+            Some(CommandResult::Error(error))
+        }
+        Err(RecvTimeoutError::Timeout) => {
+            let silent = flags.silent;
+            CoreProtectService::guard(&service.pending_plans).push(PendingPlan {
+                player,
+                direction,
+                receiver,
+                silent,
+            });
+            if !silent {
+                sink.send_message("Planning rollback asynchronously...");
+            }
+            Some(CommandResult::Ok(None))
+        }
+        Err(RecvTimeoutError::Disconnected) => {
+            let message = "planning worker disconnected".to_owned();
+            sink.send_message(&format!("Query failed: {message}"));
+            Some(CommandResult::Error(message))
+        }
+    }
+}
+
 /// Handler body the plugin registers; kept here so the command module only owns routing.
 pub fn command_handler(
     service: Arc<CoreProtectService>,
@@ -2355,6 +2924,11 @@ pub fn command_handler(
         + Sync,
 > {
     Box::new(move |context, server, sink| {
+        if let Some(result) =
+            async_change_command(&service, context.actor, context.args, server, sink)
+        {
+            return result;
+        }
         let actor_name = context.actor.name().to_owned();
         let player = context.actor.player_id();
         let actor_location = context.actor.location().cloned();

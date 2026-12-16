@@ -239,6 +239,7 @@ fn main() {
     let _ = child.wait().expect("wait worker");
     drop(reader);
 
+    let recovery_started = Instant::now();
     let connection = Connection::open(&db_path).expect("reopen crashed database");
     let integrity: String = connection
         .query_row("PRAGMA integrity_check", [], |row| row.get(0))
@@ -253,22 +254,25 @@ fn main() {
         stale_running_before >= 1,
         "expected a running rollback_jobs row before plugin boot"
     );
-    // SIGKILL leaves the worker's live lock row behind; clear it before booting the recovered plugin.
-    let cleared = connection
-        .execute(
-            "DELETE FROM database_lock WHERE pid = ?1",
-            params![i64::from(worker_pid)],
-        )
-        .expect("clear dead worker lock row");
-    assert_eq!(cleared, 1, "expected exactly one dead worker lock row");
+    let stale_lock_pid: i64 = connection
+        .query_row("SELECT pid FROM database_lock WHERE id = 1", [], |row| {
+            row.get(0)
+        })
+        .expect("read stale worker lock row");
+    assert_eq!(
+        stale_lock_pid,
+        i64::from(worker_pid),
+        "expected dead worker to own the remaining lock row"
+    );
     drop(connection);
 
+    let boot_started = Instant::now();
     let (mut host, mut manager) = boot_recovered_plugin(&dir.path);
-    let recovery_started = Instant::now();
     let enabled = manager
         .enable_all(&mut host)
         .expect("enable recovered plugin");
-    let recovery_ms = recovery_started.elapsed().as_secs_f64() * 1_000.0;
+    let boot_recovery_ms = boot_started.elapsed().as_secs_f64() * 1_000.0;
+    let total_recovery_ms = recovery_started.elapsed().as_secs_f64() * 1_000.0;
     assert_eq!(enabled, vec![PLUGIN_NAME.to_owned()]);
 
     let service = host
@@ -335,7 +339,8 @@ fn main() {
     assert!(marker_rows >= 1, "fresh write lost after disable");
 
     println!("rows_survived_crash: {rows_survived}");
-    println!("recovery_duration_ms: {:.3}", recovery_ms);
+    println!("boot_recovery_ms: {boot_recovery_ms:.3}");
+    println!("total_recovery_ms: {total_recovery_ms:.3}");
     println!("stale_running_before: {stale_running_before}");
     println!("stale_jobs_recovered: {stale_jobs_recovered}");
     println!("integrity_check: {integrity}");

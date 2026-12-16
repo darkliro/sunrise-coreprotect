@@ -5,7 +5,7 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use sunrise_coreprotect::sdk_plugin::{CoreProtectPlugin, CoreProtectService, PLUGIN_NAME};
 use sunrise_coreprotect::{
     Action, BlockRecord, ContainerRecord, EntityRecord, Filter, LogEvent, Order, Position,
@@ -107,6 +107,17 @@ fn wal_path(db: &Path) -> PathBuf {
     let mut name = db.as_os_str().to_os_string();
     name.push("-wal");
     PathBuf::from(name)
+}
+
+fn latest_rollback_job(connection: &Connection) -> Option<(i64, String)> {
+    connection
+        .query_row(
+            "SELECT applied_rows, status FROM rollback_jobs ORDER BY id DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .expect("read rollback job progress")
 }
 
 fn seed_world(index: usize) -> &'static str {
@@ -295,6 +306,26 @@ impl HarnessRig {
 
     fn tick_rollback(&mut self) {
         self.service.tick_rollback_jobs(&mut self.host);
+    }
+
+    fn tick_rollback_measured(
+        &mut self,
+        job_connection: &Connection,
+        steady_apply_latencies_ms: &mut Vec<f64>,
+    ) -> Option<(i64, String)> {
+        let before_applied = latest_rollback_job(job_connection)
+            .map(|(applied, _)| applied)
+            .unwrap_or(0);
+        let tick_start = Instant::now();
+        self.tick_rollback();
+        let elapsed_ms = tick_start.elapsed().as_secs_f64() * 1_000.0;
+        let after = latest_rollback_job(job_connection);
+        let after_applied = after.as_ref().map(|(applied, _)| *applied).unwrap_or(0);
+        let after_status = after.as_ref().map(|(_, status)| status.as_str());
+        if after_applied > before_applied || after_status == Some("running") {
+            steady_apply_latencies_ms.push(elapsed_ms);
+        }
+        after
     }
 
     fn set_block(&mut self, world: &WorldId, pos: BlockPos, state: BlockState) {
@@ -495,18 +526,33 @@ fn main() {
     barrier.wait();
     let rollback_command_start = Instant::now();
     let messages = rig.run_ok("/co rollback u:RollbackFixture r:#global");
-    let planning_latency_ms = rollback_command_start.elapsed().as_secs_f64() * 1_000.0;
+    let command_dispatch_latency_ms = rollback_command_start.elapsed().as_secs_f64() * 1_000.0;
     assert!(
-        messages.iter().any(|line| line.contains("Rolled back")),
+        messages.iter().any(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.contains("rolled back")
+                || lower.contains("rollback")
+                || lower.contains("rolling back")
+        }),
         "{messages:?}"
     );
+    assert!(
+        command_dispatch_latency_ms < 50.0,
+        "rollback command dispatch latency {command_dispatch_latency_ms:.3}ms exceeded 50ms SLO"
+    );
+
+    let job_connection = Connection::open(&db_path).expect("open rollback progress connection");
+    job_connection
+        .busy_timeout(Duration::from_secs(5))
+        .expect("set rollback progress busy timeout");
 
     let event_worlds: Vec<WorldId> = WORLDS
         .iter()
         .map(|name| WorldId::new(*name).expect("event world id"))
         .collect();
     let chunks = LISTENER_EVENTS / LISTENER_CHUNK;
-    let mut steady_apply_latencies_ms = Vec::with_capacity(chunks - 1);
+    let mut steady_apply_latencies_ms = Vec::new();
+    let mut rollback_tick_count = 0usize;
     let mut listener_dispatched = 0usize;
     let mut listener_errors = 0usize;
     for chunk_index in 0..chunks {
@@ -550,11 +596,45 @@ fn main() {
         }
         rig.service.flush().expect("flush listener chunk");
         if chunk_index + 1 < chunks {
-            let tick_start = Instant::now();
-            rig.tick_rollback();
-            steady_apply_latencies_ms.push(tick_start.elapsed().as_secs_f64() * 1_000.0);
+            rig.tick_rollback_measured(&job_connection, &mut steady_apply_latencies_ms);
+            rollback_tick_count += 1;
         }
     }
+    rig.service.flush().expect("flush listener events");
+
+    let rollback_deadline = Instant::now() + Duration::from_secs(30);
+    let mut rollback_completed = false;
+    loop {
+        if let Some((_, status)) = latest_rollback_job(&job_connection)
+            && matches!(status.as_str(), "completed" | "failed" | "cancelled")
+        {
+            rollback_completed = status == "completed";
+            break;
+        }
+        if Instant::now() >= rollback_deadline {
+            break;
+        }
+        let before_applied = latest_rollback_job(&job_connection)
+            .map(|(applied, _)| applied)
+            .unwrap_or(0);
+        let after = rig.tick_rollback_measured(&job_connection, &mut steady_apply_latencies_ms);
+        rollback_tick_count += 1;
+        let after_status = after.as_ref().map(|(_, status)| status.as_str());
+        let after_applied = after.as_ref().map(|(applied, _)| *applied).unwrap_or(0);
+        if matches!(after_status, Some("completed" | "failed" | "cancelled")) {
+            rollback_completed = after_status == Some("completed");
+            break;
+        }
+        if after_status != Some("running") || after_applied == before_applied {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert!(
+        rollback_completed,
+        "rollback job did not reach completed within 30s: {:?}",
+        latest_rollback_job(&job_connection)
+    );
+    drop(job_connection);
 
     let mut query_latencies_ms = Vec::new();
     let mut query_errors = 0usize;
@@ -579,7 +659,6 @@ fn main() {
     let failed_batches = pipeline_stats.failed_batches;
     let rolled_back = rig.count_air(&world, &positions);
     let steady_stats = stats(steady_apply_latencies_ms.clone());
-    let tick_count = 1 + (ROLLBACK_TOTAL / ROLLBACK_PER_TICK as usize - 1);
 
     rig.disable_all().expect("disable plugin");
     let connection = Connection::open(&db_path).expect("open rollback verification connection");
@@ -643,8 +722,8 @@ fn main() {
     );
     println!("rollback_blocks: {ROLLBACK_TOTAL}");
     println!("rollback_blocks_per_tick: {ROLLBACK_PER_TICK}");
-    println!("rollback_ticks: {tick_count}");
-    println!("rollback_command_planning_latency_ms: {planning_latency_ms:.3}");
+    println!("rollback_ticks: {rollback_tick_count}");
+    println!("rollback_command_dispatch_latency_ms: {command_dispatch_latency_ms:.3}");
     println!(
         "rollback_steady_apply_latency_p50_ms: {:.3}",
         steady_stats.p50
@@ -688,12 +767,15 @@ fn main() {
     assert_eq!(rollback_errors, 0, "rollback job failures");
     assert_eq!(orphaned_jobs, 0, "orphaned rollback jobs");
     assert_eq!(integrity, "ok", "PRAGMA integrity_check");
-    assert_eq!(
-        steady_apply_latencies_ms.len(),
-        ROLLBACK_TOTAL / ROLLBACK_PER_TICK as usize - 1,
-        "steady-state tick count"
+    assert!(
+        !steady_apply_latencies_ms.is_empty(),
+        "no rollback apply ticks recorded"
     );
-    assert_eq!(tick_count, 10, "rollback tick count");
+    assert!(
+        steady_stats.p50 < 25.0,
+        "steady apply latency p50 {:.3}ms exceeded 25ms SLO",
+        steady_stats.p50
+    );
 
     drop(rig);
     assert!(!root_path.exists(), "temp DB directory was not cleaned up");

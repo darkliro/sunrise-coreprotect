@@ -187,27 +187,45 @@ fn busy(error: &rusqlite::Error) -> bool {
 
 /// Whether a live-looking row can be taken over.
 ///
-/// Another machine is only visible through its heartbeat. On this machine a pid probe decides,
-/// but only together with an old heartbeat: an alive process that has not refreshed yet keeps the
-/// row, and a dead pid with a fresh heartbeat is given the grace period too.
+/// Another machine is only visible through its heartbeat. On this machine a dead pid is reclaimed
+/// immediately; otherwise the heartbeat must be old enough to expire.
 fn may_steal(held: &Holder) -> bool {
     let age = now().saturating_sub(held.heartbeat);
     if held.host != host() {
         return age > STALE_SECONDS;
     }
-    !process_alive(held.pid) && age > STALE_SECONDS
-}
-
-fn process_alive(pid: u32) -> bool {
     #[cfg(target_os = "linux")]
     {
-        std::path::Path::new(&format!("/proc/{pid}")).exists()
+        let _ = age;
+        !process_alive(held.pid)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = pid;
-        true
+        age > STALE_SECONDS
     }
+}
+
+#[cfg(target_os = "linux")]
+fn process_alive(pid: u32) -> bool {
+    let proc_path = format!("/proc/{pid}");
+    let proc_dir = std::path::Path::new(&proc_path);
+    if !proc_dir.exists() {
+        return false;
+    }
+    match std::fs::read_to_string(proc_dir.join("stat")) {
+        Ok(stat) => !matches!(
+            stat.rfind(')')
+                .and_then(|end| stat[end + 1..].trim_start().chars().next()),
+            Some('Z') | Some('X')
+        ),
+        Err(_) => proc_dir.exists(),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_alive(pid: u32) -> bool {
+    let _ = pid;
+    true
 }
 
 /// Take the row for this process, refresh it if we already hold it, or refuse with the holder.
@@ -388,5 +406,45 @@ impl SqliteStore {
     pub fn heartbeat_interval(&self) -> Option<Duration> {
         self.owns_lock
             .then_some(Duration::from_secs(HEARTBEAT_SECONDS))
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fresh_lock_from_a_dead_pid_on_this_host_is_reclaimed_immediately() {
+        let dir = std::env::temp_dir().join(format!(
+            "sunrise-lock-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("logs.db");
+        let conn = Connection::open(&path).unwrap();
+        ensure_schema(&conn).unwrap();
+        let fresh = now();
+        conn.execute(
+            "INSERT INTO database_lock (id, pid, host, started, heartbeat, token) \
+             VALUES (1, 999999999, ?1, ?2, ?2, 'dead-holder')",
+            params![host(), fresh],
+        )
+        .unwrap();
+
+        acquire(&conn).unwrap();
+
+        let pid: i64 = conn
+            .query_row("SELECT pid FROM database_lock WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(pid, i64::from(std::process::id()));
+        release(&conn);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
