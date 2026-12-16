@@ -82,12 +82,16 @@ struct PendingPlan {
 /// Refuse a rollback/restore plan that would materialize more than [`MAX_ROLLBACK_PLAN_ROWS`].
 pub fn ensure_rollback_plan_within_limit(total: usize) -> Result<(), String> {
     if total > MAX_ROLLBACK_PLAN_ROWS {
-        return Err(format!(
-            "rollback/restore plan would materialize {total} rows, exceeding the \
-             {MAX_ROLLBACK_PLAN_ROWS}-row safety cap; add filters (time, user, radius, ...) and retry"
-        ));
+        return Err(rollback_plan_cap_error(total));
     }
     Ok(())
+}
+
+fn rollback_plan_cap_error(total: usize) -> String {
+    format!(
+        "rollback/restore plan would materialize {total} rows, exceeding the \
+         {MAX_ROLLBACK_PLAN_ROWS}-row safety cap; add filters (time, user, radius, ...) and retry"
+    )
 }
 
 /// A `/co rollback` or `/co restore` waiting for `/co apply` or `/co cancel`.
@@ -191,6 +195,7 @@ pub struct CoreProtectService {
     active_rollback_jobs: Mutex<Vec<ActiveRollbackJob>>,
     pending_plans: Mutex<Vec<PendingPlan>>,
     aux_store: Mutex<Option<SqliteStore>>,
+    rollback_store: Mutex<Option<SqliteStore>>,
 }
 
 /// The blacklist lookup one event resolves to, shared by the server-bus and direct funnels.
@@ -301,6 +306,7 @@ impl CoreProtectService {
             active_rollback_jobs: Mutex::new(Vec::new()),
             pending_plans: Mutex::new(Vec::new()),
             aux_store: Mutex::new(None),
+            rollback_store: Mutex::new(None),
         }
     }
 
@@ -353,6 +359,31 @@ impl CoreProtectService {
         operation(store)
     }
 
+    fn with_rollback_store<T>(
+        &self,
+        operation: impl FnOnce(&SqliteStore) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        if self.database == Path::new(":memory:") {
+            let store = SqliteStore::open_in_memory()?;
+            return operation(&store);
+        }
+        let mut guard = Self::guard(&self.rollback_store);
+        if guard.is_none() {
+            *guard = Some(SqliteStore::open_with(
+                &self.database,
+                StoreOptions {
+                    wal: false,
+                    database_lock: false,
+                    checkpoint_seconds: 0,
+                },
+            )?);
+        }
+        let store = guard
+            .as_ref()
+            .ok_or(StoreError::Corrupt("rollback store unavailable"))?;
+        operation(store)
+    }
+
     fn planning_grace(&self) -> Duration {
         if self.database == Path::new(":memory:") {
             return SMALL_DATABASE_PLANNING_GRACE;
@@ -384,7 +415,7 @@ impl CoreProtectService {
         if self.database == Path::new(":memory:") {
             return None;
         }
-        self.with_aux_store(|store| store.world_uuid(world))
+        self.with_rollback_store(|store| store.world_uuid(world))
             .ok()
             .flatten()
     }
@@ -872,6 +903,7 @@ impl CoreProtectService {
         Self::guard(&self.active_rollback_jobs).clear();
         Self::guard(&self.pending_plans).clear();
         Self::guard(&self.aux_store).take();
+        Self::guard(&self.rollback_store).take();
     }
 
     // -- inspector ---------------------------------------------------------
@@ -1031,77 +1063,56 @@ impl CoreProtectService {
             Direction::Rollback => "rollback",
             Direction::Restore => "restore",
         };
-        let rollback_id = self
-            .with_pipeline(|pipeline| pipeline.begin_rollback(user.to_owned(), label.to_owned()))
-            .map_err(|error| error.to_string())?;
+        let rollback_id = self.begin_rollback_row(user, label)?;
         let state = match direction {
             Direction::Rollback => RollbackState::RolledBack,
             Direction::Restore => RollbackState::Restored,
         };
         let config = self.config();
         let defer = plan_exceeds_budget(&config, blocks);
-        if defer {
-            let mut remaining = blocks.to_vec();
-            let applied_blocks = match apply_blocks_budget(
-                self,
-                server,
-                direction,
-                &mut remaining,
-                Some(1),
-                deadline,
-            ) {
-                Ok(applied) => applied,
-                Err((partial, error)) => {
-                    return Err(self.discard_or_flag_failed_move(
-                        rollback_id,
-                        state,
-                        &partial,
-                        error,
-                    ));
-                }
-            };
-            let applied = AppliedWorld {
-                blocks: applied_blocks,
-                containers: apply_containers(self, server, direction, containers),
-                entities: if self.config().rollback_entities {
-                    apply_entities(server, direction, entities)
-                } else {
-                    AppliedIds::default()
-                },
-                items: apply_items(server, direction, items),
-            };
-            self.flag_world(rollback_id, state, &applied)?;
-            let counts = applied.counts(chunks(blocks));
-            if !remaining.is_empty() {
-                let total_rows = blocks.len() + containers.len() + entities.len() + items.len();
-                let job_id = self.create_job_row(user, label, total_rows)?;
-                let applied_rows = counts.total();
-                self.update_job_progress_row(job_id, applied_rows as i64)?;
-                let job = ActiveRollbackJob {
-                    job_id,
-                    rollback_id,
-                    user: user.to_owned(),
-                    direction,
-                    state,
-                    remaining_blocks: remaining,
-                    total_rows,
-                    applied_rows,
-                };
-                Self::guard(&self.active_rollback_jobs).push(job);
-            }
-            self.emit_move_feedback(server, user, direction, blocks);
-            return Ok((rollback_id, counts));
-        }
-        let applied = match self.apply_world(
-            server, direction, blocks, containers, entities, items, deadline,
+        let mut remaining = blocks.to_vec();
+        let applied_blocks = match apply_blocks_budget(
+            self,
+            server,
+            direction,
+            &mut remaining,
+            defer.then_some(1),
+            deadline,
         ) {
             Ok(applied) => applied,
-            Err((blocks, error)) => {
-                return Err(self.discard_or_flag_failed_move(rollback_id, state, &blocks, error));
+            Err((partial, error)) => {
+                return Err(self.discard_or_flag_failed_move(rollback_id, state, &partial, error));
             }
         };
-        let counts = applied.counts(chunks(blocks));
+        let applied = AppliedWorld {
+            blocks: applied_blocks,
+            containers: apply_containers(self, server, direction, containers),
+            entities: if self.config().rollback_entities {
+                apply_entities(server, direction, entities)
+            } else {
+                AppliedIds::default()
+            },
+            items: apply_items(server, direction, items),
+        };
         self.flag_world(rollback_id, state, &applied)?;
+        let counts = applied.counts(chunks(blocks));
+        if !remaining.is_empty() {
+            let total_rows = blocks.len() + containers.len() + entities.len() + items.len();
+            let job_id = self.create_job_row(user, label, total_rows)?;
+            let applied_rows = counts.total();
+            self.update_job_progress_row(job_id, applied_rows as i64)?;
+            let job = ActiveRollbackJob {
+                job_id,
+                rollback_id,
+                user: user.to_owned(),
+                direction,
+                state,
+                remaining_blocks: remaining,
+                total_rows,
+                applied_rows,
+            };
+            Self::guard(&self.active_rollback_jobs).push(job);
+        }
         self.emit_move_feedback(server, user, direction, blocks);
         Ok((rollback_id, counts))
     }
@@ -1202,6 +1213,18 @@ impl CoreProtectService {
         Ok(())
     }
 
+    fn begin_rollback_row(&self, user: &str, label: &str) -> Result<RecordId, String> {
+        if self.database == Path::new(":memory:") {
+            return self
+                .with_pipeline(|pipeline| {
+                    pipeline.begin_rollback(user.to_owned(), label.to_owned())
+                })
+                .map_err(|error| error.to_string());
+        }
+        self.with_rollback_store(|store| store.begin_rollback(user, label))
+            .map_err(|error| error.to_string())
+    }
+
     fn create_job_row(
         &self,
         user: &str,
@@ -1211,24 +1234,26 @@ impl CoreProtectService {
         let user_id = self
             .lookup_id("users", user)
             .map_err(|error| error.to_string())?;
-        self.with_aux_store(|store| store.create_rollback_job(user_id, kind, total_rows as i64))
-            .map_err(|error| error.to_string())
+        self.with_rollback_store(|store| {
+            store.create_rollback_job(user_id, kind, total_rows as i64)
+        })
+        .map_err(|error| error.to_string())
     }
 
     fn update_job_progress_row(&self, job_id: RecordId, applied_rows: i64) -> Result<(), String> {
-        self.with_aux_store(|store| store.update_rollback_job_progress(job_id, applied_rows))
+        self.with_rollback_store(|store| store.update_rollback_job_progress(job_id, applied_rows))
             .map(|_| ())
             .map_err(|error| error.to_string())
     }
 
     fn finish_job_row(&self, job_id: RecordId) -> Result<(), String> {
-        self.with_aux_store(|store| store.finish_rollback_job(job_id))
+        self.with_rollback_store(|store| store.finish_rollback_job(job_id))
             .map(|_| ())
             .map_err(|error| error.to_string())
     }
 
     fn cancel_job_row(&self, job_id: RecordId) -> Result<(), String> {
-        self.with_aux_store(|store| store.cancel_rollback_job(job_id))
+        self.with_rollback_store(|store| store.cancel_rollback_job(job_id))
             .map(|_| ())
             .map_err(|error| error.to_string())
     }
@@ -1449,7 +1474,7 @@ impl CoreProtectService {
             )?;
             return self.update_job_progress_row(job_id, applied_rows as i64);
         }
-        self.with_aux_store(|store| {
+        self.with_rollback_store(|store| {
             store.apply_rollback_state_and_job_progress(
                 rollback_id,
                 crate::types::Table::Block,
@@ -1554,8 +1579,10 @@ impl CoreProtectService {
             .map_err(|error| error.to_string())?;
             return Ok(());
         }
-        self.with_aux_store(|store| store.apply_rollback_state(rollback_id, table, &ids, state))
-            .map_err(|error| error.to_string())?;
+        self.with_rollback_store(|store| {
+            store.apply_rollback_state(rollback_id, table, &ids, state)
+        })
+        .map_err(|error| error.to_string())?;
         Ok(())
     }
 
@@ -2700,6 +2727,7 @@ fn apply_area_for(
 
 fn query_all_paged<T>(
     mut fetch: impl FnMut(u32, u32) -> Result<Vec<T>, StoreError>,
+    max_rows: usize,
 ) -> Result<Vec<T>, String> {
     const PAGE: u32 = 1_000;
     let mut all = Vec::new();
@@ -2707,6 +2735,9 @@ fn query_all_paged<T>(
     loop {
         let batch = fetch(PAGE, offset).map_err(|error| error.to_string())?;
         let count = u32::try_from(batch.len()).unwrap_or(u32::MAX);
+        if all.len().saturating_add(batch.len()) > max_rows {
+            return Err(rollback_plan_cap_error(MAX_ROLLBACK_PLAN_ROWS + 1));
+        }
         all.extend(batch);
         if count < PAGE {
             return Ok(all);
@@ -2727,18 +2758,26 @@ fn plan_rollback_rows(
     direction: Direction,
     created: Timestamp,
 ) -> Result<PendingRollback, String> {
-    let blocks = query_all_paged(|limit, offset| {
-        service.blocks(world, block_filter.clone(), order, limit, offset)
-    })?;
-    let containers = query_all_paged(|limit, offset| {
-        service.containers(world, container_filter.clone(), limit, offset)
-    })?;
-    let entities = query_all_paged(|limit, offset| {
-        service.entities(world, entity_filter.clone(), limit, offset)
-    })?;
-    let items = query_all_paged(|limit, offset| {
-        service.items(world, item_filter.clone(), order, limit, offset)
-    })?;
+    let mut total = 0usize;
+    let blocks = query_all_paged(
+        |limit, offset| service.blocks(world, block_filter.clone(), order, limit, offset),
+        MAX_ROLLBACK_PLAN_ROWS.saturating_sub(total),
+    )?;
+    total = total.saturating_add(blocks.len());
+    let containers = query_all_paged(
+        |limit, offset| service.containers(world, container_filter.clone(), limit, offset),
+        MAX_ROLLBACK_PLAN_ROWS.saturating_sub(total),
+    )?;
+    total = total.saturating_add(containers.len());
+    let entities = query_all_paged(
+        |limit, offset| service.entities(world, entity_filter.clone(), limit, offset),
+        MAX_ROLLBACK_PLAN_ROWS.saturating_sub(total),
+    )?;
+    total = total.saturating_add(entities.len());
+    let items = query_all_paged(
+        |limit, offset| service.items(world, item_filter.clone(), order, limit, offset),
+        MAX_ROLLBACK_PLAN_ROWS.saturating_sub(total),
+    )?;
     Ok(PendingRollback {
         player,
         direction,

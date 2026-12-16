@@ -196,8 +196,7 @@ fn may_steal(held: &Holder) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = age;
-        !process_alive(held.pid)
+        !process_alive(held.pid) || age >= STALE_SECONDS
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -437,6 +436,50 @@ mod tests {
 
         acquire(&conn).unwrap();
 
+        let pid: i64 = conn
+            .query_row("SELECT pid FROM database_lock WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(pid, i64::from(std::process::id()));
+        release(&conn);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_alive_pid_lock_is_reclaimed_only_after_stale_seconds() {
+        let dir = std::env::temp_dir().join(format!(
+            "sunrise-lock-live-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("logs.db");
+        let conn = Connection::open(&path).unwrap();
+        ensure_schema(&conn).unwrap();
+        let alive_pid = 1;
+        let fresh = now();
+        conn.execute(
+            "INSERT INTO database_lock (id, pid, host, started, heartbeat, token) \
+             VALUES (1, ?1, ?2, ?3, ?3, 'alive-fresh')",
+            params![alive_pid, host(), fresh],
+        )
+        .unwrap();
+
+        assert!(matches!(acquire(&conn), Err(StoreError::Locked { .. })));
+
+        let stale = now() - STALE_SECONDS - 10;
+        conn.execute(
+            "UPDATE database_lock SET heartbeat = ?1 WHERE id = 1",
+            params![stale],
+        )
+        .unwrap();
+
+        acquire(&conn).unwrap();
         let pid: i64 = conn
             .query_row("SELECT pid FROM database_lock WHERE id = 1", [], |row| {
                 row.get(0)

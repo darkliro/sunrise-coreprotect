@@ -776,6 +776,11 @@ fn main() {
         "steady apply latency p50 {:.3}ms exceeded 25ms SLO",
         steady_stats.p50
     );
+    assert!(
+        steady_stats.p99 < 25.0,
+        "steady apply latency p99 {:.3}ms exceeded 25ms SLO",
+        steady_stats.p99
+    );
 
     drop(rig);
     assert!(!root_path.exists(), "temp DB directory was not cleaned up");
