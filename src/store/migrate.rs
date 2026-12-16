@@ -3,7 +3,7 @@
 //! The file carries one `schema_version` row with the version this binary writes. A file written
 //! before versioning (our tables, no version table) is the only kind that existed when migration 1
 //! shipped, so it adopts v1 by running every later migration: migration 1 is `SCHEMA`, whose every
-//! statement is `CREATE ... IF NOT EXISTS`, and the newer entries only add tables.
+//! statement is `CREATE ... IF NOT EXISTS`, and the newer entries only add tables or indices.
 //!
 //! A file from a newer build is refused, never opened read-only, and a Java CoreProtect file is
 //! refused before any of our DDL can land in it.

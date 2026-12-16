@@ -122,7 +122,7 @@ impl SqliteStore {
             }
         }
         conn.execute_batch(
-            "PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;",
+            "PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; PRAGMA journal_size_limit = 67108864;",
         )?;
         if options.database_lock {
             lock::acquire(&conn)?;
@@ -731,6 +731,7 @@ pub fn purge_with_filter(
 ) -> Result<usize, StoreError> {
     let conn = Connection::open(path)?;
     conn.busy_timeout(Duration::from_secs(5))?;
+    conn.execute_batch("PRAGMA journal_size_limit = 67108864;")?;
     purge_on_connection(&conn, world_id, user_id, older_than_secs)
 }
 

@@ -38,6 +38,10 @@ CREATE INDEX IF NOT EXISTS block_logs_time_user
     ON block_logs (timestamp, user_id);
 CREATE INDEX IF NOT EXISTS block_logs_rollback
     ON block_logs (rolled_back, timestamp);
+CREATE INDEX IF NOT EXISTS idx_block_world_ts
+    ON block_logs (world_id, timestamp);
+CREATE INDEX IF NOT EXISTS idx_block_user_ts
+    ON block_logs (user_id, timestamp);
 
 CREATE TABLE IF NOT EXISTS container_logs (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -57,6 +61,10 @@ CREATE INDEX IF NOT EXISTS container_logs_position
     ON container_logs (world_id, x, y, z, timestamp);
 CREATE INDEX IF NOT EXISTS container_logs_time_user
     ON container_logs (timestamp, user_id);
+CREATE INDEX IF NOT EXISTS idx_container_world_ts
+    ON container_logs (world_id, timestamp);
+CREATE INDEX IF NOT EXISTS idx_container_rb_ts
+    ON container_logs (rolled_back, timestamp);
 
 CREATE TABLE IF NOT EXISTS entity_logs (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -75,6 +83,10 @@ CREATE INDEX IF NOT EXISTS entity_logs_position
     ON entity_logs (world_id, x, y, z, timestamp);
 CREATE INDEX IF NOT EXISTS entity_logs_time_user
     ON entity_logs (timestamp, user_id);
+CREATE INDEX IF NOT EXISTS idx_entity_world_ts
+    ON entity_logs (world_id, timestamp);
+CREATE INDEX IF NOT EXISTS idx_entity_rb_ts
+    ON entity_logs (rolled_back, timestamp);
 
 CREATE TABLE IF NOT EXISTS message_logs (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -328,14 +340,35 @@ pub(super) const DURABILITY_COLUMNS: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// Composite indices migration 4 adds for production lookup, purge and rollback queries.
+pub(super) const QUERY_INDEXES: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_block_world_ts
+    ON block_logs (world_id, timestamp);
+CREATE INDEX IF NOT EXISTS idx_block_user_ts
+    ON block_logs (user_id, timestamp);
+CREATE INDEX IF NOT EXISTS idx_container_world_ts
+    ON container_logs (world_id, timestamp);
+CREATE INDEX IF NOT EXISTS idx_container_rb_ts
+    ON container_logs (rolled_back, timestamp);
+CREATE INDEX IF NOT EXISTS idx_entity_world_ts
+    ON entity_logs (world_id, timestamp);
+CREATE INDEX IF NOT EXISTS idx_entity_rb_ts
+    ON entity_logs (rolled_back, timestamp);
+"#;
+
 /// The schema version this binary writes and reads.
-pub(super) const SCHEMA_VERSION: i64 = 3;
+pub(super) const SCHEMA_VERSION: i64 = 4;
 
 /// Ordered migrations; each is applied exactly once and is idempotent for a fresh file.
 ///
 /// Append only: never edit a shipped entry. Migration 1 is the whole original schema and every
 /// statement is `CREATE ... IF NOT EXISTS`, which is why a file written before versioning adopts
 /// v1 without any DDL on its tables. Migration 2 adds the remaining CoreProtect 22.4 tables.
-/// Migration 3 adds durable world UUIDs, container slots and rollback jobs.
-pub(super) const MIGRATIONS: &[(i64, &str)] =
-    &[(1, SCHEMA), (2, PARITY_TABLES), (3, DURABILITY_TABLES)];
+/// Migration 3 adds durable world UUIDs, container slots and rollback jobs. Migration 4 adds
+/// composite indices for production lookup, purge and rollback queries.
+pub(super) const MIGRATIONS: &[(i64, &str)] = &[
+    (1, SCHEMA),
+    (2, PARITY_TABLES),
+    (3, DURABILITY_TABLES),
+    (4, QUERY_INDEXES),
+];
