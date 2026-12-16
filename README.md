@@ -258,6 +258,35 @@ enable/disable lifecycle through the real `PluginManager` and `LiveServerHost` �
 capability-present and capability-absent hosts for `BatchHost`, `EffectHost` and persistent
 multi-world `WorldUuid` rollback checks.
 
+## Stress Harnesses & Benchmarks
+
+Five reproducible `--release` stress harnesses live under `examples/` to validate aged-database
+query plans, sustained ingestion + WAL reclamation, concurrent mixed operations, `SIGKILL` crash
+recovery, and 20 TPS tick-loop MSPT budgets:
+
+```sh
+cargo run --release --example harness_1_aged_cold
+cargo run --release --example harness_2_saturation_wal
+cargo run --release --example harness_3_allinone_ops
+cargo run --release --example harness_4_crash_sigkill
+cargo run --release --example harness_5_tickloop_20tps
+```
+
+Measured `--release` results (SQLite schema v4, 6 composite indexes, 64 MiB `journal_size_limit`,
+async off-tick rollback planning, dedicated `rollback_store` connection, 8 ms per-tick block
+budget):
+
+| Harness | Workload | Key `--release` Metrics | Hard Assertions |
+|---|---|---|---|
+| `harness_1_aged_cold` | 5M mixed rows (645 MB on disk, 3 worlds, 1k players, 60d) | `page p50=0.145 ms / p99=9.849 ms`, `count p50=69.2 ms / p99=305.0 ms`, `VmHWM=7.48 MiB` | 36/36 oracle matches, `EXPLAIN QUERY PLAN` index usage, `quick_check=ok` |
+| `harness_2_saturation_wal` | 5k→50k/s drain ramp (`flush()` included) + 1s reader + 100k purge + 20k writes | **`49,779 events/s`** sustained, `wal_max=66.6 MB → 0` after `TRUNCATE` | `dropped=0`, `written=20,000`, `lock_busy_errors=0`, `integrity_check=ok` |
+| `harness_3_allinone_ops` | Same 1M DB: 20k `EventBus` events + 3 staff threads + 100k purge + 5k rollback | `/co rollback` dispatch **`2.102 ms`**, steady apply **`p50=3.152 ms / p99=8.656 ms`** | `dispatch < 50 ms`, `p50 < 25 ms`, `p99 < 25 ms`, `0` drops/errors/orphans |
+| `harness_4_crash_sigkill` | Child process `SIGKILL` mid-ingest/purge + automatic stale-PID lock takeover | `boot_recovery=4.156 ms`, `total_recovery=8.627 ms` | Automatic `database_lock` takeover, `stale_jobs_recovered=1/1`, `integrity_check=ok` |
+| `harness_5_tickloop_20tps` | Real 20 TPS (50 ms cadence) loop: `EventBus` + small (200) & large (3k) rollbacks + 3 staff + 100k purge | **`mspt p50=0.055 ms / p95=3.561 ms / p99=14.235 ms / max=14.235 ms`** | `mspt_p99 < 50 ms`, `mspt_max < 50 ms`, `200/200` + `3000/3000` restored, `integrity_check=ok` |
+
+*Note: Harnesses run against `PluginManager` + `LiveServerHost` / `MockWorld` on real disk storage
+to validate plugin and SQLite behavior before live Folia server soak testing.*
+
 ## License
 
 [PolyForm Shield License 1.0.0](https://polyformproject.org/licenses/shield/1.0.0/), as declared
