@@ -1,0 +1,28 @@
+name = "Sunrise CoreProtect"
+summary = "CoreProtect-compatible block, container and entity logging with rollback, restore and preview for Sunrise."
+description = """
+Rollback-first logging for Sunrise servers, compatible with CoreProtect command syntax and the `co_*` schema.
+
+## Features
+
+- Block, container, entity, item, chat and session logging through a bounded async SQLite WAL pipeline
+- `/co inspect`, `lookup`, `rollback`, `restore`, `undo`, `preview`, `purge`, `near`, `status`, `reload`, `cancel` and `import`
+- Chunk-batched rollback plans with per-tick budgets, deferred multi-tick jobs and undo mirrors
+- `WorldUuid` safety, pseudo-user filters, blacklist and `coreprotect.*` permissions
+- Dedicated SQLite worker with configurable batching, retention auto-purge and zero-leak reload
+
+## Requirements
+
+- Sunrise server with Plugin SDK 8.x (API 0.2), server side
+- `coreprotect.*` permission nodes or op-level fallback in `coreprotect.toml`
+"""
+authors = ["darkliro"]
+license = "MIT"
+homepage = "https://github.com/darkliro/sunrise-coreprotect"
+issues = "https://github.com/darkliro/sunrise-coreprotect/issues"
+icon = "icon.png"
+categories = ["management", "utility"]
+
+[[screenshots]]
+path = "overview.png"
+caption = "Sunrise CoreProtect overview"
