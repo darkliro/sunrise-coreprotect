@@ -2,8 +2,12 @@
 name = "sunrise-coreprotect"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.95"
 license = "PolyForm-Shield-1.0.0"
 description = "CoreProtect-compatible block logging, inspection and rollback engine for Sunrise servers"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 sunrise-plugin-sdk = { git = "https://github.com/darkliro/sunrise-plugin-sdk", tag = "v8.1.2" }

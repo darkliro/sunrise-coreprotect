@@ -295,6 +295,6 @@ in `Cargo.toml`. This is a source-available license, not an OSI open-source lice
 
 `sunrise-coreprotect` is an independent Rust clean-room implementation compatible with
 [CoreProtect](https://github.com/PlayPro/CoreProtect)'s command syntax and `co_*` schema for the
-Sunrise plugin SDK; zero upstream code is included here. CoreProtect is not bundled. Command
+Sunrise plugin SDK; zero upstream Java code is included here. CoreProtect is not bundled. Command
 names, filter syntax and the `co_*` schema follow CoreProtect conventions so existing moderators
 and documentation still apply.

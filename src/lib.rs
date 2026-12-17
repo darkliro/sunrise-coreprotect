@@ -14,6 +14,8 @@
 //! The crate is standalone: SQLite arrives through the bundled `rusqlite`, and the plugin that
 //! hosts the engine lives in its own crate.
 
+#![forbid(unsafe_code)]
+
 pub mod blacklist;
 pub mod commands;
 pub mod config;
