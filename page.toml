@@ -7,13 +7,17 @@ Rollback-first logging for Sunrise servers, compatible with CoreProtect command 
 
 - Block, container, entity, item, chat and session logging through a bounded async SQLite WAL pipeline
 - `/co inspect`, `lookup`, `rollback`, `restore`, `undo`, `preview`, `purge`, `near`, `status`, `reload`, `cancel` and `import`
+- SDK 8.2 actor provenance attribution for real players, fake players/machines and explicit `#unknown`
+- Preserves modded `ItemStack.raw_components` and handles `InventoryKind::Custom { size }` containers without clamping
+- Entity rollback restores opaque persistent data through `spawn_entity_with_data`
+- Admin-console `PanelDescriptor` summarizing recent audit/rollback activity and evidence
 - Chunk-batched rollback plans with per-tick budgets, deferred multi-tick jobs and undo mirrors
 - `WorldUuid` safety, pseudo-user filters, blacklist and `coreprotect.*` permissions
 - Dedicated SQLite worker with configurable batching, retention auto-purge and zero-leak reload
 
 ## Requirements
 
-- Sunrise server with Plugin SDK 8.x (API 0.2), server side
+- Sunrise server with Plugin SDK 8.2 (API 0.2), server side
 - `coreprotect.*` permission nodes or op-level fallback in `coreprotect.toml`
 """
 authors = ["darkliro"]

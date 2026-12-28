@@ -12,7 +12,7 @@ use sunrise_plugin_sdk::events::player::{PlayerBucketEmptyEvent, PlayerBucketFil
 use sunrise_plugin_sdk::events::world::{PortalCreateEvent, PortalCreateReason};
 use sunrise_plugin_sdk::prelude::*;
 
-use super::{block_at, block_material, log, player_name, position, toggles};
+use super::{actor_name, block_at, block_material, log, position, provenance_user, toggles};
 use crate::config::{CoreProtectConfig, LoggingToggles};
 use crate::sdk_plugin::CoreProtectService;
 use crate::types::{Action, BlockRecord, ContainerRecord, ItemRecord, LogEvent, MessageRecord};
@@ -31,7 +31,7 @@ pub(crate) fn register(ctx: &mut PluginContext<'_>, service: Arc<CoreProtectServ
                 if !toggles(&config).block_break {
                     return;
                 }
-                let user = player_name(server, event.player);
+                let user = actor_name(server, Some(event.player), None, "#unknown");
                 let mut record = BlockRecord::new(
                     user,
                     event.world.key().to_owned(),
@@ -54,7 +54,7 @@ pub(crate) fn register(ctx: &mut PluginContext<'_>, service: Arc<CoreProtectServ
                 if !toggles(&config).block_place {
                     return;
                 }
-                let user = player_name(server, event.player);
+                let user = actor_name(server, Some(event.player), None, "#unknown");
                 let mut record = BlockRecord::new(
                     user,
                     event.world.key().to_owned(),
@@ -91,7 +91,8 @@ pub(crate) fn register(ctx: &mut PluginContext<'_>, service: Arc<CoreProtectServ
                 if !toggles(&config).explosions {
                     return;
                 }
-                let user = explosion_user(&block_material(&event.block));
+                let user = provenance_user(server, None)
+                    .unwrap_or_else(|| explosion_user(&block_material(&event.block)).to_owned());
                 let mut positions = Vec::new();
                 for pos in &event.affected_blocks {
                     if !positions.contains(pos) {
@@ -105,7 +106,7 @@ pub(crate) fn register(ctx: &mut PluginContext<'_>, service: Arc<CoreProtectServ
                     let old =
                         block_at(server, &event.world, pos).map(|state| block_material(&state));
                     let mut record = BlockRecord::new(
-                        user,
+                        user.clone(),
                         event.world.key().to_owned(),
                         position(pos),
                         Action::BlockExplosion,
@@ -164,7 +165,7 @@ pub(crate) fn register(ctx: &mut PluginContext<'_>, service: Arc<CoreProtectServ
                 if !toggles(&config).sign_text {
                     return;
                 }
-                let user = player_name(server, event.player);
+                let user = actor_name(server, Some(event.player), None, "#unknown");
                 let message = event
                     .lines
                     .iter()
@@ -200,8 +201,9 @@ pub(crate) fn register(ctx: &mut PluginContext<'_>, service: Arc<CoreProtectServ
                 if !toggles(&config).dispensers || event.item.amount == 0 {
                     return;
                 }
+                let user = actor_name(server, None, None, "#dispenser");
                 let record = ContainerRecord::new(
-                    "#dispenser",
+                    user,
                     event.world.key().to_owned(),
                     position(event.pos),
                     Action::ContainerRemove,
@@ -225,7 +227,7 @@ pub(crate) fn register(ctx: &mut PluginContext<'_>, service: Arc<CoreProtectServ
                 }
                 let target = adjacent(event.block, event.block_face);
                 let mut record = BlockRecord::new(
-                    player_name(server, event.player),
+                    actor_name(server, Some(event.player), None, "#unknown"),
                     event.world.key().to_owned(),
                     position(target),
                     Action::BlockBucketEmpty,
@@ -249,7 +251,7 @@ pub(crate) fn register(ctx: &mut PluginContext<'_>, service: Arc<CoreProtectServ
                     return;
                 }
                 let mut record = BlockRecord::new(
-                    player_name(server, event.player),
+                    actor_name(server, Some(event.player), None, "#unknown"),
                     event.world.key().to_owned(),
                     position(event.block),
                     Action::BlockBucketFill,
@@ -276,11 +278,12 @@ pub(crate) fn register(ctx: &mut PluginContext<'_>, service: Arc<CoreProtectServ
                     PortalCreateReason::EndPlatform => "minecraft:end_portal",
                     _ => "minecraft:nether_portal",
                 };
+                let user = actor_name(server, None, event.entity, "#environment");
                 for &pos in &event.blocks {
                     let old =
                         block_at(server, &event.world, pos).map(|state| block_material(&state));
                     let mut record = BlockRecord::new(
-                        "#environment",
+                        user.clone(),
                         event.world.key().to_owned(),
                         position(pos),
                         Action::BlockPlace,
@@ -311,10 +314,7 @@ pub(crate) fn register(ctx: &mut PluginContext<'_>, service: Arc<CoreProtectServ
                 if clicked.contains("mushroom") && !toggles.mushroom_growth {
                     return;
                 }
-                let user = event
-                    .player
-                    .map(|player| player_name(server, player))
-                    .unwrap_or_else(|| "#bonemeal".to_owned());
+                let user = actor_name(server, event.player, None, "#bonemeal");
                 for (pos, state) in &event.blocks {
                     let mut record = BlockRecord::new(
                         user.clone(),
@@ -351,7 +351,7 @@ pub(crate) fn register(ctx: &mut PluginContext<'_>, service: Arc<CoreProtectServ
                 let Some(player) = event.player else {
                     return;
                 };
-                let user = player_name(server, player);
+                let user = actor_name(server, Some(player), None, "#environment");
                 let mut record = ItemRecord::new(
                     user,
                     event.world.key().to_owned(),

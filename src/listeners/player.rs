@@ -12,7 +12,7 @@ use sunrise_plugin_sdk::prelude::*;
 
 use super::containers::{OpenContainers, flush_player_containers};
 use super::{
-    block_at, block_material, entity_snapshot, item_nbt, log, player_name, player_place, position,
+    actor_name, block_at, block_material, entity_snapshot, item_nbt, log, player_place, position,
     toggles,
 };
 use crate::config::CoreProtectConfig;
@@ -44,7 +44,7 @@ pub(crate) fn register(
             if !toggles(&config).player_sessions {
                 return;
             }
-            let user = player_name(server, event.player);
+            let user = actor_name(server, Some(event.player), None, "#unknown");
             log(
                 server,
                 &pipeline,
@@ -63,7 +63,7 @@ pub(crate) fn register(
             if !toggles(&config).player_sessions {
                 return;
             }
-            let user = player_name(server, event.player);
+            let user = actor_name(server, Some(event.player), None, "#unknown");
             log(
                 server,
                 &pipeline,
@@ -79,7 +79,7 @@ pub(crate) fn register(
             if !toggles(&config).player_messages {
                 return;
             }
-            let user = player_name(server, event.player);
+            let user = actor_name(server, Some(event.player), None, "#unknown");
             let (world, pos) = player_place(server, event.player);
             let record = MessageRecord::new(
                 user,
@@ -99,7 +99,7 @@ pub(crate) fn register(
             if !toggles(&config).entity_kills {
                 return;
             }
-            let user = player_name(server, event.player);
+            let user = actor_name(server, Some(event.player), None, "#unknown");
             let (world, pos) = player_place(server, event.player);
             let record =
                 EntityRecord::new(user, world, pos, Action::EntityKill, "minecraft:player");
@@ -130,7 +130,7 @@ pub(crate) fn register(
                 if !toggles(&config).player_commands {
                     return;
                 }
-                let user = player_name(server, event.player);
+                let user = actor_name(server, Some(event.player), None, "#unknown");
                 let (world, pos) = player_place(server, event.player);
                 let record =
                     MessageRecord::new(user, world, pos, Action::Command, event.message.clone());
@@ -150,7 +150,7 @@ pub(crate) fn register(
                 if !(toggles.item_transactions && toggles.item_drops) {
                     return;
                 }
-                let user = player_name(server, event.player);
+                let user = actor_name(server, Some(event.player), None, "#unknown");
                 let (world, pos) = player_place(server, event.player);
                 let mut record = ItemRecord::new(
                     user,
@@ -175,7 +175,7 @@ pub(crate) fn register(
                 let Some((world, kind, pos, _)) = entity_snapshot(server, event.entity) else {
                     return;
                 };
-                let user = player_name(server, event.player);
+                let user = actor_name(server, Some(event.player), None, "#unknown");
                 let mut record = BlockRecord::new(user, world.key().to_owned(), pos, Action::Click);
                 record.new_mat = Some(kind);
                 log(server, &pipeline, LogEvent::Block(record));
@@ -190,7 +190,7 @@ pub(crate) fn register(
             if !toggles(&config).item_transactions {
                 return;
             }
-            let user = player_name(server, event.player);
+            let user = actor_name(server, Some(event.player), None, "#unknown");
             let (world, pos) = player_place(server, event.player);
             let mut record = ItemRecord::new(
                 user,
@@ -216,7 +216,7 @@ pub(crate) fn register(
                 if !(toggles.item_transactions && toggles.item_pickups) {
                     return;
                 }
-                let user = player_name(server, event.player);
+                let user = actor_name(server, Some(event.player), None, "#unknown");
                 let (world, pos) = player_place(server, event.player);
                 let mut record = ItemRecord::new(
                     user,
@@ -242,7 +242,7 @@ pub(crate) fn register(
                 if !toggles(&config).item_transactions {
                     return;
                 }
-                let user = player_name(server, event.player);
+                let user = actor_name(server, Some(event.player), None, "#unknown");
                 let mut record = ContainerRecord::new(
                     user,
                     event.world.key().to_owned(),
@@ -277,7 +277,7 @@ fn handle_interact(
         return;
     };
     let player = event.player;
-    let user = player_name(server, player);
+    let user = actor_name(server, Some(player), None, "#unknown");
     let inspecting = inspector
         .lock()
         .map(|inspector| inspector.is_inspecting(&user))

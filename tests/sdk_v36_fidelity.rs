@@ -647,6 +647,57 @@ fn container_rollback_restores_item_nbt_and_damage() -> SdkResult<()> {
 }
 
 #[test]
+fn modded_raw_components_and_custom_container_rollback_round_trip() -> SdkResult<()> {
+    let pos = BlockPos::new(22, 64, 25);
+    let material = MaterialId::parse("gregtech:unstable_ingot")?;
+    let mut raw = NbtCompound::new();
+    raw.insert("gregtech:charge", NbtValue::Int(7));
+    raw.insert("custom:flag", NbtValue::String("live".to_owned()));
+    let mut nested = NbtCompound::new();
+    nested.insert("tier", NbtValue::Short(4));
+    raw.insert("gregtech:data", NbtValue::Compound(nested));
+    let stack = ItemStack::new(material.clone(), 1)?.with_raw_components(raw.clone());
+    let mut inventory = Inventory::new(InventoryKind::Custom { size: 120 });
+    inventory.set(119, Some(stack))?;
+    let mut rig = Rig::with_containers("custom-raw-nbt", vec![(pos, inventory)])?;
+
+    let mut open = InventoryOpenEvent {
+        player: rig.player,
+        inventory_id: InventoryId::new(8),
+        inventory_kind: InventoryKind::Custom { size: 120 },
+        holder: Some(InventoryHolder::Block {
+            world: rig.world.clone(),
+            pos,
+        }),
+        cancelled: false,
+    };
+    dispatch_event(&mut rig.host, &mut open)?;
+    rig.set_container(pos, Inventory::new(InventoryKind::Custom { size: 120 }));
+    let mut close = InventoryCloseEvent {
+        player: rig.player,
+        inventory_id: InventoryId::new(8),
+        inventory_kind: InventoryKind::Custom { size: 120 },
+        holder: Some(InventoryHolder::Block {
+            world: rig.world.clone(),
+            pos,
+        }),
+    };
+    dispatch_event_observe(&mut rig.host, &mut close)?;
+    rig.flush();
+    assert!(rig.container_slot(pos, 119).is_none());
+
+    rig.run_ok("/co rollback r:#global");
+    let restored = rig.container_slot(pos, 119).ok_or_else(|| {
+        sunrise_plugin_sdk::error::SdkError::PluginError("slot 119 lost".to_owned())
+    })?;
+    assert_eq!(restored.material, material);
+    assert_eq!(restored.raw_components, raw);
+    assert_eq!(restored.raw_components.get_int("gregtech:charge"), Some(7));
+
+    rig.teardown()
+}
+
+#[test]
 fn live_entity_death_rolls_back_with_persistent_data() -> SdkResult<()> {
     let mut rig = Rig::new("entities")?;
     let pos = BlockPos::new(30, 64, 30);
@@ -1266,6 +1317,7 @@ fn listener_parity_55_families_log_their_rows() -> SdkResult<()> {
     let moved = ItemStack::new(MaterialId::parse("minecraft:iron_ingot")?, 3)?;
 
     let mut push = InventoryMoveItemEvent {
+        world: world.clone(),
         source_kind: InventoryKind::Hopper,
         destination_kind: InventoryKind::Chest(3),
         item: moved.clone(),
@@ -1278,6 +1330,7 @@ fn listener_parity_55_families_log_their_rows() -> SdkResult<()> {
     dispatch_event(&mut rig.host, &mut push)?;
 
     let mut pull = InventoryMoveItemEvent {
+        world: world.clone(),
         source_kind: InventoryKind::Chest(3),
         destination_kind: InventoryKind::Hopper,
         item: moved.clone(),
@@ -1296,6 +1349,7 @@ fn listener_parity_55_families_log_their_rows() -> SdkResult<()> {
         pos: next_hopper_pos,
     });
     let mut hopper_to_hopper = InventoryMoveItemEvent {
+        world: world.clone(),
         source_kind: InventoryKind::Hopper,
         destination_kind: InventoryKind::Hopper,
         item: moved,

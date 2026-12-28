@@ -178,7 +178,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "sunrise-coreprotect"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rusqlite",
  "serde",
@@ -188,8 +188,8 @@ dependencies = [
 
 [[package]]
 name = "sunrise-plugin-sdk"
-version = "8.1.2"
-source = "git+https://github.com/darkliro/sunrise-plugin-sdk?tag=v8.1.2#8b8ff298440acf096fef69845c4f9f19e2d97e90"
+version = "8.2.0"
+source = "git+https://github.com/darkliro/sunrise-plugin-sdk?tag=v8.2.0#502ab273b6bd09f9a992fa1461c814d712079fa9"
 
 [[package]]
 name = "syn"

@@ -77,6 +77,93 @@ pub(crate) fn player_name(server: &mut dyn ServerContext, player: PlayerId) -> S
     name.unwrap_or_else(|| player.to_string())
 }
 
+/// The host's recorded provenance for `entity`, or the current action when none is attached.
+fn provenance_for(
+    server: &mut dyn ServerContext,
+    entity: Option<EntityId>,
+) -> Option<ActorProvenance> {
+    let host = server.actor_provenance_host()?;
+    if let Some(entity) = entity
+        && let Some(provenance) = host.entity_provenance(entity)
+    {
+        return Some(provenance);
+    }
+    host.current_provenance()
+}
+
+/// Resolve the host provenance to the user column, or `None` when the host records none.
+pub(crate) fn provenance_user(
+    server: &mut dyn ServerContext,
+    entity: Option<EntityId>,
+) -> Option<String> {
+    let provenance = provenance_for(server, entity)?;
+    Some(render_provenance(server, provenance, 0))
+}
+
+fn render_provenance(
+    server: &mut dyn ServerContext,
+    provenance: ActorProvenance,
+    depth: usize,
+) -> String {
+    match &provenance.actor {
+        ActionSource::Player(player) => player_name(server, *player),
+        ActionSource::Entity(entity) => {
+            if depth < 2
+                && let Some(nested) = provenance_for(server, Some(*entity))
+                && nested.actor != provenance.actor
+            {
+                return render_provenance(server, nested, depth + 1);
+            }
+            entity_snapshot(server, *entity)
+                .map(|(_, kind, _, _)| kind)
+                .unwrap_or_else(|| "#entity".to_owned())
+        }
+        ActionSource::Plugin(name) => plugin_actor_name(name),
+        ActionSource::Block { .. } => "#block".to_owned(),
+        ActionSource::Server => "#server".to_owned(),
+        ActionSource::Unknown => "#unknown".to_owned(),
+        _ => "#unknown".to_owned(),
+    }
+}
+
+fn plugin_actor_name(name: &str) -> String {
+    if let Some(fake) = name.strip_prefix("fake_player:")
+        && !fake.is_empty()
+    {
+        return fake.to_owned();
+    }
+    if let Some(machine) = name.strip_prefix("machine:")
+        && !machine.is_empty()
+    {
+        return if machine.starts_with('#') {
+            machine.to_owned()
+        } else {
+            format!("#{machine}")
+        };
+    }
+    if name.starts_with('#') {
+        name.to_owned()
+    } else {
+        format!("#{name}")
+    }
+}
+
+/// Pick the actor label: host provenance first, then the event's player, then the legacy pseudo-user.
+pub(crate) fn actor_name(
+    server: &mut dyn ServerContext,
+    player: Option<PlayerId>,
+    entity: Option<EntityId>,
+    fallback: &str,
+) -> String {
+    if let Some(user) = provenance_user(server, entity) {
+        return user;
+    }
+    match player {
+        Some(player) => player_name(server, player),
+        None => fallback.to_owned(),
+    }
+}
+
 /// The player's world and block position, or empty values when the player is gone.
 pub(crate) fn player_place(server: &mut dyn ServerContext, player: PlayerId) -> (String, Position) {
     let mut place = None;
@@ -166,15 +253,20 @@ pub(crate) fn block_material(state: &BlockState) -> String {
     state.material.to_string()
 }
 
-/// The item metadata snapshot `restoration_stack()` consumes: `{Damage:<n>,custom_data:{...}}`.
+/// The item metadata snapshot `restoration_stack()` consumes: `{Damage:<n>,custom_data:{...},
+/// raw_components_hex:"..."}`.
 ///
-/// `restoration_stack()` reads `Damage:` and keeps the whole string under the
-/// `coreprotect:item_nbt` component, so the payload survives a rollback even though the SDK has no
-/// raw-SNBT constructor. `None` when the stack carries neither damage nor custom data.
+/// The raw NBT bytes keep modded components lossless while the outer fields remain readable for
+/// legacy rows. `None` when the stack carries no damage, custom data or raw components.
 pub(crate) fn item_nbt(item: &ItemStack) -> Option<String> {
     let damage = item.components.damage;
     let custom = &item.components.custom_data;
-    if damage.is_none() && custom.is_empty() {
+    let raw = if item.raw_components.is_empty() {
+        None
+    } else {
+        item.raw_components.to_bytes().ok().map(|bytes| hex(&bytes))
+    };
+    if damage.is_none() && custom.is_empty() && raw.is_none() {
         return None;
     }
     let mut out = String::from("{");
@@ -190,6 +282,15 @@ pub(crate) fn item_nbt(item: &ItemStack) -> Option<String> {
         }
         out.push_str("custom_data:");
         out.push_str(&container_text(custom));
+        first = false;
+    }
+    if let Some(raw) = raw {
+        if !first {
+            out.push(',');
+        }
+        out.push_str("raw_components_hex:\"");
+        out.push_str(&raw);
+        out.push('"');
     }
     out.push('}');
     Some(out)

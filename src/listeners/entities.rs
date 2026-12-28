@@ -13,8 +13,8 @@ use sunrise_plugin_sdk::events::misc::{HangingBreakCause, HangingBreakEvent, Han
 use sunrise_plugin_sdk::prelude::*;
 
 use super::{
-    block_at, block_material, entity_snapshot, hex, item_nbt, location_position, log, player_at,
-    player_name, position, toggles,
+    actor_name, block_at, block_material, entity_snapshot, hex, item_nbt, location_position, log,
+    player_at, player_name, position, provenance_user, toggles,
 };
 use crate::config::CoreProtectConfig;
 use crate::pipeline::LogPipeline;
@@ -24,10 +24,11 @@ use crate::types::{Action, BlockRecord, EntityRecord, ItemRecord, LogEvent, Posi
 pub(crate) const ENTITY_UUID_PREFIX: &str = "uuid:";
 
 /// Who caused a damage event, resolved at death time so the kill row names the actor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Killer {
     Player(PlayerId),
     Entity(EntityId),
+    Named(String),
     Environment,
 }
 
@@ -99,8 +100,9 @@ pub(crate) fn register(
                 }
                 let old =
                     block_at(server, &event.world, event.pos).map(|state| block_material(&state));
+                let user = actor_name(server, None, Some(event.entity_id), "#entity");
                 let mut record = BlockRecord::new(
-                    "#entity",
+                    user,
                     event.world.key().to_owned(),
                     position(event.pos),
                     Action::EntityChangeBlock,
@@ -129,11 +131,14 @@ pub(crate) fn register(
                 if toggles.exclude_tnt && kind == Some("minecraft:tnt") {
                     return;
                 }
-                let user = match kind {
-                    Some("minecraft:tnt") => "#tnt",
-                    Some("minecraft:creeper") => "#creeper",
-                    _ => "#explosion",
-                };
+                let user = provenance_user(server, Some(event.entity_id)).unwrap_or_else(|| {
+                    match kind {
+                        Some("minecraft:tnt") => "#tnt",
+                        Some("minecraft:creeper") => "#creeper",
+                        _ => "#explosion",
+                    }
+                    .to_owned()
+                });
                 let mut positions = event.blocks.clone();
                 if positions.is_empty() {
                     let origin = location_position(&event.location);
@@ -142,7 +147,7 @@ pub(crate) fn register(
                 for pos in positions {
                     let old = block_at(server, &world, pos).map(|state| block_material(&state));
                     let mut record = BlockRecord::new(
-                        user,
+                        user.clone(),
                         world.key().to_owned(),
                         position(pos),
                         Action::BlockExplosion,
@@ -169,8 +174,9 @@ pub(crate) fn register(
                     Some((_, _, pos, data)) => (pos, data),
                     None => (location_position(&event.location), None),
                 };
+                let user = actor_name(server, None, Some(event.entity_id), "#spawn");
                 let mut record = EntityRecord::new(
-                    "#spawn",
+                    user,
                     event.location.world.key().to_owned(),
                     pos,
                     Action::EntitySpawn,
@@ -192,9 +198,12 @@ pub(crate) fn register(
                 if !toggles(&config).entity_kills || event.final_damage <= 0.0 {
                     return;
                 }
-                let killer = actor_for(server, event.damager_id)
-                    .map(Killer::Player)
-                    .unwrap_or(Killer::Entity(event.damager_id));
+                let killer = match provenance_user(server, Some(event.damager_id)) {
+                    Some(user) => Killer::Named(user),
+                    None => actor_for(server, event.damager_id)
+                        .map(Killer::Player)
+                        .unwrap_or(Killer::Entity(event.damager_id)),
+                };
                 if let Ok(mut killers) = killers.lock() {
                     killers.record(event.entity_id, killer, Instant::now());
                 }
@@ -208,12 +217,15 @@ pub(crate) fn register(
         ctx.subscribe_cancellable::<EntityDamageByBlockEvent>(
             EventPriority::Monitor,
             true,
-            move |event, _server| {
+            move |event, server| {
                 if !toggles(&config).entity_kills || event.final_damage <= 0.0 {
                     return;
                 }
+                let killer = provenance_user(server, None)
+                    .map(Killer::Named)
+                    .unwrap_or(Killer::Environment);
                 if let Ok(mut killers) = killers.lock() {
-                    killers.record(event.entity_id, Killer::Environment, Instant::now());
+                    killers.record(event.entity_id, killer, Instant::now());
                 }
             },
         );
@@ -268,8 +280,10 @@ pub(crate) fn register(
                 else {
                     return;
                 };
-                let user = player_at(server, &world, pos)
-                    .map(|player| player_name(server, player))
+                let user = provenance_user(server, Some(event.entity_id))
+                    .or_else(|| {
+                        player_at(server, &world, pos).map(|player| player_name(server, player))
+                    })
                     .unwrap_or_else(|| "#entity".to_owned());
                 let mut record = ItemRecord::new(
                     user,
@@ -301,8 +315,10 @@ pub(crate) fn register(
                 let Some((world, pos)) = entity_place(server, event.entity_id) else {
                     return;
                 };
-                let user = player_at(server, &world, pos)
-                    .map(|player| player_name(server, player))
+                let user = provenance_user(server, Some(event.entity_id))
+                    .or_else(|| {
+                        player_at(server, &world, pos).map(|player| player_name(server, player))
+                    })
                     .unwrap_or_else(|| "#entity".to_owned());
                 let record = ItemRecord::new(
                     user,
@@ -331,10 +347,13 @@ pub(crate) fn register(
                 else {
                     return;
                 };
-                let user = event
-                    .shooter
-                    .and_then(|shooter| actor_for(server, shooter))
-                    .map(|player| player_name(server, player))
+                let user = provenance_user(server, event.shooter)
+                    .or_else(|| {
+                        event
+                            .shooter
+                            .and_then(|shooter| actor_for(server, shooter))
+                            .map(|player| player_name(server, player))
+                    })
                     .unwrap_or_else(|| "#entity".to_owned());
                 let mut record =
                     EntityRecord::new(user, world.key().to_owned(), pos, Action::EntitySpawn, kind);
@@ -354,10 +373,7 @@ pub(crate) fn register(
                 if !toggles(&config).block_place {
                     return;
                 }
-                let user = event
-                    .player
-                    .map(|player| player_name(server, player))
-                    .unwrap_or_else(|| "#entity".to_owned());
+                let user = actor_name(server, event.player, None, "#entity");
                 let mut record = BlockRecord::new(
                     user,
                     event.world.key().to_owned(),
@@ -385,10 +401,13 @@ pub(crate) fn register(
                 } else if !toggles.natural_break {
                     return;
                 }
-                let user = event
-                    .remover
-                    .and_then(|remover| actor_for(server, remover))
-                    .map(|player| player_name(server, player))
+                let user = provenance_user(server, event.remover)
+                    .or_else(|| {
+                        event
+                            .remover
+                            .and_then(|remover| actor_for(server, remover))
+                            .map(|player| player_name(server, player))
+                    })
                     .unwrap_or_else(|| "#environment".to_owned());
                 let mut record = BlockRecord::new(
                     user,
@@ -449,6 +468,7 @@ fn killer_name(server: &mut dyn ServerContext, killer: Option<Killer>) -> String
         Some(Killer::Entity(entity)) => {
             entity_kind(server, entity).unwrap_or_else(|| "#entity".to_owned())
         }
+        Some(Killer::Named(name)) => name,
         Some(Killer::Environment) => "#environment".to_owned(),
         None => "#entity".to_owned(),
     }

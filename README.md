@@ -204,7 +204,7 @@ blocks and containers are immediately visible to `/co lookup`, rollback and rest
 
 ## sunrise-plugin-sdk integration
 
-Built against [`sunrise-plugin-sdk`](https://github.com/darkliro/sunrise-plugin-sdk) 8.1.2.
+Built against [`sunrise-plugin-sdk`](https://github.com/darkliro/sunrise-plugin-sdk) 8.2.0.
 
 | Item | Value |
 |---|---|
@@ -217,7 +217,7 @@ Built against [`sunrise-plugin-sdk`](https://github.com/darkliro/sunrise-plugin-
 | Config | `<plugins>/sunrise-coreprotect/coreprotect.toml`, `[coreprotect]` section |
 | Database | `coreprotect/coreprotect.db` by default |
 
-The tagged git dependency in `Cargo.toml` pins `sunrise-plugin-sdk` `v8.1.2`. On enable the plugin
+The tagged git dependency in `Cargo.toml` pins `sunrise-plugin-sdk` `v8.2.0`. On enable the plugin
 reads `[coreprotect]`, opens the SQLite store, loads `blacklist.txt`, starts the pipeline worker,
 registers the service and `/co`, and subscribes every listener family. On disable it stops the
 worker, unregisters the commands and listeners, revokes owned batches, drops the `EffectOwner`
@@ -240,7 +240,7 @@ service registry, and share it with other plugins. SQLite arrives through the bu
 and no Bukkit, Paper or Folia type crosses its API.
 
 Requires Rust 1.95 and edition 2024. The crate builds standalone from the tagged
-[`sunrise-plugin-sdk`](https://github.com/darkliro/sunrise-plugin-sdk) `v8.1.2` git dependency.
+[`sunrise-plugin-sdk`](https://github.com/darkliro/sunrise-plugin-sdk) `v8.2.0` git dependency.
 
 ```sh
 cargo build --locked

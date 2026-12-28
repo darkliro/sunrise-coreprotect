@@ -5,7 +5,7 @@
 //! blocking work (SQLite queries, world writes) happens on the caller's thread, never inside the
 //! logger's worker.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
@@ -15,9 +15,11 @@ use std::time::{Duration, Instant};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use sunrise_plugin_sdk::actor::{CommandActor, MessageSink};
+use sunrise_plugin_sdk::admin_panel::{EvidenceRef, PanelDescriptor, PanelWidget};
 use sunrise_plugin_sdk::block_data::BlockEntityData;
 use sunrise_plugin_sdk::capabilities::{BatchHost, BatchOptions, BatchOwner, BatchRegion};
 use sunrise_plugin_sdk::command::{ArgSpec, CommandSpec};
+use sunrise_plugin_sdk::component::Component;
 use sunrise_plugin_sdk::config::ConfigStore;
 use sunrise_plugin_sdk::effect::{EffectHost, EffectOwner};
 use sunrise_plugin_sdk::entity::{EntityId, EntityUuid};
@@ -53,6 +55,10 @@ use crate::types::{Action, LogEvent, Position, RecordId, Timestamp, unix_now};
 
 /// The plugin manifest name used by the SDK manager.
 pub const PLUGIN_NAME: &str = "sunrise-coreprotect";
+/// The admin-console panel id for recent audit and rollback activity.
+pub const PANEL_ID: &str = PLUGIN_NAME;
+/// How many recent audit/rollback lines the panel keeps.
+const PANEL_ACTIVITY_LIMIT: usize = 24;
 
 /// The config file the `[coreprotect]` section is read from.
 pub const CONFIG_PATH: &str = "coreprotect.toml";
@@ -196,6 +202,7 @@ pub struct CoreProtectService {
     pending_plans: Mutex<Vec<PendingPlan>>,
     aux_store: Mutex<Option<SqliteStore>>,
     rollback_store: Mutex<Option<SqliteStore>>,
+    recent_activity: Mutex<VecDeque<String>>,
 }
 
 /// The blacklist lookup one event resolves to, shared by the server-bus and direct funnels.
@@ -307,6 +314,7 @@ impl CoreProtectService {
             pending_plans: Mutex::new(Vec::new()),
             aux_store: Mutex::new(None),
             rollback_store: Mutex::new(None),
+            recent_activity: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -609,6 +617,105 @@ impl CoreProtectService {
 
     pub fn paused(&self) -> bool {
         self.pipeline.paused()
+    }
+
+    /// Record one short audit or rollback line for the admin-console panel.
+    pub fn record_activity(&self, line: impl Into<String>) {
+        let mut activity = Self::guard(&self.recent_activity);
+        activity.push_back(line.into());
+        while activity.len() > PANEL_ACTIVITY_LIMIT {
+            activity.pop_front();
+        }
+    }
+
+    /// Recent audit/rollback activity newest first, for panels and commands.
+    pub fn recent_activity(&self) -> Vec<String> {
+        Self::guard(&self.recent_activity)
+            .iter()
+            .rev()
+            .cloned()
+            .collect()
+    }
+
+    /// Admin-console panel builder for recent audit/rollback activity and evidence summary.
+    pub fn panel_descriptor(&self) -> PanelDescriptor {
+        let stats = self.stats();
+        let active_jobs = Self::guard(&self.active_rollback_jobs).len();
+        let pending_plans = Self::guard(&self.pending_plans).len();
+        let recent = self.recent_activity();
+        let last = self.last_rollback().ok().flatten();
+        let mut widgets = vec![
+            PanelWidget::metric("events_pushed", stats.pushed as f64),
+            PanelWidget::metric("events_written", stats.written as f64),
+            PanelWidget::metric("events_dropped", stats.dropped as f64),
+            PanelWidget::metric("failed_batches", stats.failed_batches as f64),
+            PanelWidget::metric("active_rollback_jobs", active_jobs as f64),
+            PanelWidget::metric("pending_plans", pending_plans as f64),
+            PanelWidget::new(Component::text(format!(
+                "paused={} last_error={}",
+                stats.paused,
+                stats.last_error.as_deref().unwrap_or("none")
+            ))),
+        ];
+        let log_lines = if recent.is_empty() {
+            vec!["No recent audit or rollback activity.".to_owned()]
+        } else {
+            recent
+        };
+        widgets.push(PanelWidget::log(log_lines));
+        let rows = match &last {
+            Some(info) => vec![vec![
+                info.id.to_string(),
+                info.timestamp.to_string(),
+                info.user.clone(),
+                info.direction.clone(),
+                info.rows.to_string(),
+            ]],
+            None => vec![vec![
+                "-".to_owned(),
+                "-".to_owned(),
+                "-".to_owned(),
+                "none".to_owned(),
+                "0".to_owned(),
+            ]],
+        };
+        widgets.push(PanelWidget::Table {
+            columns: vec![
+                "id".to_owned(),
+                "timestamp".to_owned(),
+                "user".to_owned(),
+                "direction".to_owned(),
+                "rows".to_owned(),
+            ],
+            rows,
+        });
+        let mut panel = PanelDescriptor::new(PANEL_ID, Component::text("Sunrise CoreProtect"))
+            .with_revision(stats.written)
+            .with_widgets(widgets)
+            .with_evidence(
+                EvidenceRef::new("sqlite", self.database.display().to_string())
+                    .with_label("CoreProtect SQLite database"),
+            )
+            .with_evidence(
+                EvidenceRef::new("config", CONFIG_PATH).with_label("CoreProtect configuration"),
+            )
+            .with_evidence(
+                EvidenceRef::new(
+                    "pipeline",
+                    format!(
+                        "pushed={};written={};dropped={};failed={}",
+                        stats.pushed, stats.written, stats.dropped, stats.failed_batches
+                    ),
+                )
+                .with_label("Logger pipeline counters"),
+            );
+        if let Some(info) = &last {
+            panel = panel.with_evidence(
+                EvidenceRef::new("rollback", info.id.to_string())
+                    .with_label(format!("Latest {} by {}", info.direction, info.user)),
+            );
+        }
+        panel
     }
 
     fn with_pipeline<T>(
@@ -1113,6 +1220,14 @@ impl CoreProtectService {
             };
             Self::guard(&self.active_rollback_jobs).push(job);
         }
+        self.record_activity(format!(
+            "{label} #{rollback_id} by {user}: {} row(s) ({} block(s), {} container(s), {} entity(ies), {} item(s))",
+            counts.total(),
+            counts.blocks,
+            counts.containers,
+            counts.entities,
+            counts.items
+        ));
         self.emit_move_feedback(server, user, direction, blocks);
         Ok((rollback_id, counts))
     }
@@ -1654,6 +1769,13 @@ impl CoreProtectService {
             self.with_pipeline(|pipeline| pipeline.finish_undo(info.id))
                 .map_err(|error| error.to_string())?;
         }
+        self.record_activity(format!(
+            "undo #{} from {}: {} row(s), {} failed",
+            info.id,
+            info.direction,
+            counts.total(),
+            counts.failed()
+        ));
         Ok(Some((info, counts)))
     }
 
@@ -1989,6 +2111,9 @@ fn restoration_stack(material: MaterialId, amount: u8, nbt: Option<&str>) -> Opt
         if let Some(damage) = parse_nbt_damage(nbt) {
             stack = stack.with_damage(damage);
         }
+        if let Some(raw) = parse_raw_components(nbt) {
+            stack.set_raw_components(raw);
+        }
         if let Ok(key) = sunrise_plugin_sdk::pdc::NamespacedKey::new("coreprotect", "item_nbt") {
             stack.components.custom_data.set(
                 key,
@@ -1997,6 +2122,16 @@ fn restoration_stack(material: MaterialId, amount: u8, nbt: Option<&str>) -> Opt
         }
     }
     Some(stack)
+}
+
+/// Decode the lossless raw-components payload appended to modern `item_nbt` snapshots.
+fn parse_raw_components(nbt: &str) -> Option<sunrise_plugin_sdk::nbt::NbtCompound> {
+    let marker = "raw_components_hex:\"";
+    let start = nbt.find(marker)? + marker.len();
+    let rest = nbt.get(start..)?;
+    let end = rest.find('"')?;
+    let bytes = crate::listeners::unhex(rest.get(..end)?)?;
+    sunrise_plugin_sdk::nbt::NbtCompound::from_bytes(&bytes).ok()
 }
 
 /// Read the top-level `Damage` key out of an SNBT snapshot such as `{Damage:5s,...}`.
@@ -2422,6 +2557,13 @@ impl CoreProtectPlugin {
     pub fn service(&self) -> Option<Arc<CoreProtectService>> {
         self.service.as_ref().map(Arc::clone)
     }
+
+    /// Admin-console panel exposed by the enabled plugin.
+    pub fn panel_descriptor(&self) -> Option<PanelDescriptor> {
+        self.service
+            .as_ref()
+            .map(|service| service.panel_descriptor())
+    }
 }
 
 impl Default for CoreProtectPlugin {
@@ -2634,10 +2776,11 @@ pub fn command_spec() -> CommandSpec {
         .alias("coreprotect")
         .alias("core")
         .description("CoreProtect block logging, inspection and rollback")
-        .usage("/co <help|inspect|lookup|rollback|restore|undo|apply|cancel|purge|near|status|reload|consumer|teleport|page|network-debug> [args...]")
-        .arg(ArgSpec::optional("arguments").with_type(
-            sunrise_plugin_sdk::brigadier::ArgumentType::GreedyString,
-        ))
+        .usage("/co <subcommand:choice> [arguments:arguments]")
+        .arg(
+            ArgSpec::optional("arguments")
+                .with_type(sunrise_plugin_sdk::brigadier::ArgumentType::GreedyString),
+        )
 }
 
 fn change_direction_for(raw: &str) -> Option<Direction> {

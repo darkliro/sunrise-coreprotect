@@ -11,7 +11,7 @@ use sunrise_plugin_sdk::events::player::PlayerArmorStandManipulateEvent;
 use sunrise_plugin_sdk::inventory::InventoryAction;
 use sunrise_plugin_sdk::prelude::*;
 
-use super::{entity_snapshot, item_nbt, log, player_name, player_place, position, toggles};
+use super::{actor_name, entity_snapshot, item_nbt, log, player_place, position, toggles};
 use crate::config::CoreProtectConfig;
 use crate::pipeline::LogPipeline;
 use crate::types::{Action, ContainerRecord, LogEvent};
@@ -46,7 +46,7 @@ pub(crate) fn flush_player_containers(
         return;
     };
     let after = snapshot(server, &session.world, session.pos);
-    let user = player_name(server, player_uuid);
+    let user = actor_name(server, Some(player_uuid), None, "#unknown");
     log_diff(
         server,
         pipeline,
@@ -144,7 +144,7 @@ pub(crate) fn register(
                 let Some(item) = item.filter(|item| item.amount > 0) else {
                     return;
                 };
-                let user = player_name(server, event.player);
+                let user = actor_name(server, Some(event.player), None, "#unknown");
                 let amount = i64::from(item.amount);
                 let amount = if action == Action::ContainerRemove {
                     -amount
@@ -178,7 +178,7 @@ pub(crate) fn register(
                 let Some(result) = event.result.as_ref() else {
                     return;
                 };
-                let user = player_name(server, event.player);
+                let user = actor_name(server, Some(event.player), None, "#unknown");
                 let (world, pos) = player_place(server, event.player);
                 let mut record = ContainerRecord::new(
                     user,
@@ -207,7 +207,7 @@ pub(crate) fn register(
                 let Some((world, _, pos, _)) = entity_snapshot(server, event.armor_stand) else {
                     return;
                 };
-                let user = player_name(server, event.player);
+                let user = actor_name(server, Some(event.player), None, "#unknown");
                 if let Some(item) = event.player_item.as_ref().filter(|item| item.amount > 0) {
                     let mut record = ContainerRecord::new(
                         user.clone(),
@@ -255,10 +255,11 @@ pub(crate) fn register(
                 if !matches!(event.source_kind, InventoryKind::Hopper) {
                     return;
                 }
+                let user = actor_name(server, None, None, "#hopper");
                 log_hopper_move(
                     server,
                     &pipeline,
-                    "#hopper",
+                    &user,
                     &event.source_holder,
                     &event.destination_holder,
                     &event.item,
@@ -282,10 +283,11 @@ pub(crate) fn register(
                 {
                     return;
                 }
+                let user = actor_name(server, None, None, "#hopper");
                 log_hopper_move(
                     server,
                     &pipeline,
-                    "#hopper",
+                    &user,
                     &event.source_holder,
                     &event.destination_holder,
                     &event.item,

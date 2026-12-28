@@ -1,19 +1,24 @@
 //! SDK 8.x capability adoption proof through only public `PluginManager` / `LiveServerHost` APIs.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use sunrise_coreprotect::sdk_plugin::{CoreProtectPlugin, CoreProtectService, PLUGIN_NAME};
+use sunrise_coreprotect::Order;
+use sunrise_coreprotect::sdk_plugin::{
+    CoreProtectPlugin, CoreProtectService, PANEL_ID, PLUGIN_NAME,
+};
 use sunrise_coreprotect::store::RollbackState;
 use sunrise_plugin_sdk::actor::{CommandActor, VecMessageSink};
 use sunrise_plugin_sdk::batch::ReferenceBatchHost;
 use sunrise_plugin_sdk::capabilities::{BatchOwner, HostTeardownToken};
 use sunrise_plugin_sdk::effect::{EffectEngine, EffectPacket};
-use sunrise_plugin_sdk::entity::EquipmentSlot;
+use sunrise_plugin_sdk::entity::{EntityId, EquipmentSlot};
 use sunrise_plugin_sdk::error::SdkResult;
 use sunrise_plugin_sdk::event::dispatch_event;
 use sunrise_plugin_sdk::events::block::{BlockBreakEvent, BlockPlaceEvent};
+use sunrise_plugin_sdk::events::entity::EntityChangeBlockEvent;
 use sunrise_plugin_sdk::events::inventory::InventoryClickEvent;
 use sunrise_plugin_sdk::folia::{
     AsyncScheduler, EntityScheduler, GlobalRegionScheduler, RegionScheduler,
@@ -177,11 +182,37 @@ enum Backend {
     },
 }
 
+#[derive(Default)]
+struct TestProvenanceHost {
+    current: Option<ActorProvenance>,
+    entities: HashMap<EntityId, ActorProvenance>,
+}
+
+impl ActorProvenanceHost for TestProvenanceHost {
+    fn current_provenance(&self) -> Option<ActorProvenance> {
+        self.current.clone()
+    }
+
+    fn record_provenance(&mut self, provenance: ActorProvenance) -> SdkResult<()> {
+        self.current = Some(provenance);
+        Ok(())
+    }
+
+    fn clear_provenance(&mut self) {
+        self.current = None;
+    }
+
+    fn entity_provenance(&self, entity: EntityId) -> Option<ActorProvenance> {
+        self.entities.get(&entity).cloned()
+    }
+}
+
 /// Public-API host wrapper: a plain `LiveServerHost`, or a `ReferenceBatchHost` with an
 /// optional `EffectEngine`, so one rig can exercise every capability combination.
 struct TestHost {
     backend: Backend,
     batch_stats: Arc<Mutex<BatchStats>>,
+    provenance: TestProvenanceHost,
 }
 
 impl TestHost {
@@ -189,6 +220,7 @@ impl TestHost {
         Self {
             backend: Backend::Plain(LiveServerHost::new()),
             batch_stats: Arc::new(Mutex::new(BatchStats::default())),
+            provenance: TestProvenanceHost::default(),
         }
     }
 
@@ -200,6 +232,7 @@ impl TestHost {
                 effects: effects.then(EffectEngine::new),
             },
             batch_stats,
+            provenance: TestProvenanceHost::default(),
         }
     }
 
@@ -280,6 +313,10 @@ impl ServerContext for TestHost {
 
     fn network_host(&mut self) -> Option<&mut dyn NetworkHost> {
         ServerContext::network_host(self.live_mut())
+    }
+
+    fn actor_provenance_host(&mut self) -> Option<&mut dyn ActorProvenanceHost> {
+        Some(&mut self.provenance)
     }
 
     fn custom_entity_host(&mut self) -> Option<&mut dyn CustomEntityHost> {
@@ -579,6 +616,14 @@ impl Rig {
             .live_mut()
             .server_mut()
             .set_permission_provider(Box::new(permissions));
+    }
+
+    fn set_provenance(&mut self, provenance: Option<ActorProvenance>) {
+        self.host.provenance.current = provenance;
+    }
+
+    fn set_entity_provenance(&mut self, entity: EntityId, provenance: ActorProvenance) {
+        self.host.provenance.entities.insert(entity, provenance);
     }
 
     fn tick(&mut self) {
@@ -1664,5 +1709,171 @@ fn reload_lifecycle_cleans_up_owners_and_world_uuids() -> SdkResult<()> {
     assert_eq!(rig.block(&overworld, second).material, MaterialId::AIR);
     assert_eq!(rig.block(&nether, second).material, MaterialId::AIR);
 
+    rig.disable_all()
+}
+
+#[test]
+fn actor_provenance_attributes_players_fake_players_machines_and_unknown() -> SdkResult<()> {
+    let overworld = WorldId::new("minecraft:overworld")?;
+    let mut rig = Rig::boot(
+        "provenance",
+        TestHost::plain(),
+        vec![WorldSpec::new(overworld.clone())],
+    )?;
+
+    let real_pos = BlockPos::new(1, 64, 1);
+    rig.set_provenance(Some(ActorProvenance::new(ActionSource::Player(rig.player))));
+    rig.place_block_for(rig.player, &overworld, real_pos)?;
+
+    let fake_pos = BlockPos::new(2, 64, 2);
+    rig.set_provenance(Some(ActorProvenance::new(ActionSource::Plugin(
+        "fake_player:Builder".to_owned(),
+    ))));
+    rig.place_block_for(rig.player, &overworld, fake_pos)?;
+
+    let machine_pos = BlockPos::new(3, 64, 3);
+    rig.set_provenance(Some(ActorProvenance::new(ActionSource::Plugin(
+        "machine:quarry".to_owned(),
+    ))));
+    rig.place_block_for(rig.player, &overworld, machine_pos)?;
+
+    let unknown_pos = BlockPos::new(4, 64, 4);
+    rig.set_provenance(Some(ActorProvenance::new(ActionSource::Unknown)));
+    rig.place_block_for(rig.player, &overworld, unknown_pos)?;
+
+    let container_pos = BlockPos::new(5, 64, 5);
+    rig.set_container(
+        &overworld,
+        container_pos,
+        Inventory::new(InventoryKind::Chest(3)),
+    );
+    rig.set_provenance(Some(ActorProvenance::new(ActionSource::Plugin(
+        "fake_player:Bot".to_owned(),
+    ))));
+    let mut click = InventoryClickEvent {
+        player: rig.player,
+        inventory_id: InventoryId::new(1),
+        inventory_kind: InventoryKind::Chest(3),
+        holder: Some(InventoryHolder::Block {
+            world: overworld.clone(),
+            pos: container_pos,
+        }),
+        title: None,
+        clicked_section: Some(InventorySection::Top),
+        slot: 0,
+        raw_slot: 0,
+        click: ClickType::Left,
+        action: InventoryAction::PlaceAll,
+        current_item: None,
+        cursor: Some(ItemStack::new(MaterialId::parse("minecraft:diamond")?, 1)?),
+        hotbar_button: None,
+        cancelled: false,
+    };
+    dispatch_event(&mut rig.host, &mut click)?;
+
+    let entity_id = EntityId::new(99);
+    rig.set_provenance(Some(ActorProvenance::new(ActionSource::Entity(entity_id))));
+    rig.set_entity_provenance(
+        entity_id,
+        ActorProvenance::new(ActionSource::Plugin("machine:drill".to_owned())),
+    );
+    let mut change = EntityChangeBlockEvent {
+        entity_id,
+        world: overworld.clone(),
+        pos: BlockPos::new(7, 64, 7),
+        to: BlockState::air(),
+        cancelled: false,
+    };
+    dispatch_event(&mut rig.host, &mut change)?;
+    rig.flush();
+
+    let blocks = rig
+        .service
+        .blocks(
+            overworld.as_str(),
+            Default::default(),
+            Order::NewestFirst,
+            20,
+            0,
+        )
+        .map_err(|error| SdkError::PluginError(error.to_string()))?;
+    let user_at = |x: i32| {
+        blocks
+            .iter()
+            .find(|row| row.pos.x == x)
+            .map(|row| row.user.as_str())
+    };
+    assert_eq!(user_at(1), Some("Steve"));
+    assert_eq!(user_at(2), Some("Builder"));
+    assert_eq!(user_at(3), Some("#quarry"));
+    assert_eq!(user_at(4), Some("#unknown"));
+    assert_ne!(user_at(4), Some("#environment"));
+    assert_eq!(user_at(7), Some("#drill"));
+
+    let containers = rig
+        .service
+        .containers(overworld.as_str(), Default::default(), 10, 0)
+        .map_err(|error| SdkError::PluginError(error.to_string()))?;
+    assert_eq!(containers[0].user, "Bot");
+    assert_eq!(
+        containers[0].pos,
+        sunrise_coreprotect::Position::new(5, 64, 5)
+    );
+
+    rig.disable_all()
+}
+
+#[test]
+fn admin_panel_summarizes_recent_activity_and_evidence() -> SdkResult<()> {
+    let overworld = WorldId::new("minecraft:overworld")?;
+    let mut rig = Rig::boot(
+        "panel",
+        TestHost::plain(),
+        vec![WorldSpec::new(overworld.clone())],
+    )?;
+    rig.place_block(&overworld, BlockPos::new(1, 64, 1))?;
+    rig.flush();
+    rig.run_ok("/co rollback r:#global");
+
+    let panel = rig.service.panel_descriptor();
+    assert_eq!(panel.id, PANEL_ID);
+    assert_eq!(panel.title.to_plain_text(), "Sunrise CoreProtect");
+    let metric = |label: &str| {
+        panel.widgets.iter().find_map(|widget| match widget {
+            PanelWidget::Metric {
+                label: name, value, ..
+            } if name == label => Some(*value),
+            _ => None,
+        })
+    };
+    assert!(metric("events_written").is_some_and(|value| value >= 1.0));
+    assert_eq!(metric("active_rollback_jobs"), Some(0.0));
+    assert!(panel.widgets.iter().any(|widget| matches!(
+        widget,
+        PanelWidget::Log { lines } if lines.iter().any(|line| line.contains("rollback #"))
+    )));
+    assert!(panel.widgets.iter().any(|widget| matches!(
+        widget,
+        PanelWidget::Table { rows, .. }
+            if rows.iter().any(|row| row.iter().any(|cell| cell == "rollback"))
+    )));
+    assert!(
+        panel
+            .evidence
+            .iter()
+            .any(|evidence| evidence.kind == "sqlite")
+    );
+    assert!(
+        panel
+            .evidence
+            .iter()
+            .any(|evidence| evidence.kind == "config")
+    );
+    assert!(
+        panel
+            .evidence
+            .iter()
+            .any(|evidence| evidence.kind == "rollback")
+    );
     rig.disable_all()
 }

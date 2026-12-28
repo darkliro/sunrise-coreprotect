@@ -60,32 +60,44 @@ pub const ALIASES: &[(&str, &str)] = &[
 pub const SUBCOMMANDS: &[(&str, &str)] = &[
     ("help", "show this list"),
     ("inspect, i", "toggle the click inspector"),
-    ("lookup, l", "search the logs (<filters> [#count|#summary])"),
+    (
+        "lookup, l",
+        "search the logs (<filters:filters> [#count:flag] [#summary:flag])",
+    ),
     (
         "rollback, rb",
-        "undo matching block changes (<filters> [#preview])",
+        "undo matching block changes (<filters:filters> [#preview:flag])",
     ),
     (
         "restore, rs",
-        "re-apply matching block changes (<filters> [#preview])",
+        "re-apply matching block changes (<filters:filters> [#preview:flag])",
     ),
-    ("undo [u:<staff>]", "undo your last rollback or restore"),
+    (
+        "undo [u:player] [#silent:flag] [#verbose:flag]",
+        "undo your last rollback or restore",
+    ),
     ("apply", "apply your pending preview"),
     (
         "cancel",
         "cancel your pending preview or active rollback job",
     ),
-    ("import <path>", "import a Java CoreProtect database"),
-    ("purge, pg", "delete rows matching [<filters>] [#optimize]"),
-    ("near", "list players within [radius]"),
+    ("import <path:path>", "import a Java CoreProtect database"),
+    (
+        "purge, pg",
+        "delete rows matching [filters:filters] [#optimize:flag]",
+    ),
+    ("near", "list players within [radius:number]"),
     ("status", "show the engine and pipeline state"),
     ("reload", "re-read [coreprotect] and blacklist.txt"),
     (
         "consumer",
         "pause, resume, flush or inspect the log consumer",
     ),
-    ("teleport, tp", "teleport to [world] <x> <y> <z>"),
-    ("page", "re-show page <n> of your last lookup"),
+    (
+        "teleport, tp",
+        "teleport to [world:world] <x:number> <y:number> <z:number>",
+    ),
+    ("page", "re-show page <page:number> of your last lookup"),
     ("network-debug", "show or toggle SQLite network debugging"),
 ];
 
@@ -148,7 +160,7 @@ pub fn dispatch(
                 sink,
                 &format!("Unknown /co subcommand `{raw}`; try /co help"),
             );
-            CommandResult::Usage("/co <help|inspect|lookup|rollback|restore|undo|apply|cancel|import|purge|near|status|reload|consumer|teleport|page|network-debug> [args...]".to_owned())
+            CommandResult::Usage("/co <subcommand:choice> [arguments:arguments]".to_owned())
         }
     }
 }
@@ -253,7 +265,7 @@ fn inspect(
         Ok(parsed) => parsed,
         Err(error) => {
             reply(sink, &format!("Bad filter: {error}"));
-            return CommandResult::Usage("/co inspect [page:<n>]".to_owned());
+            return CommandResult::Usage("/co inspect [page:number]".to_owned());
         }
     };
     if let Some(page) = parsed.filter.page {
@@ -296,7 +308,9 @@ fn lookup(
         Ok(parsed) => parsed,
         Err(error) => {
             reply(sink, &format!("Bad filter: {error}"));
-            return CommandResult::Usage("/co lookup <filters> [#count|#summary]".to_owned());
+            return CommandResult::Usage(
+                "/co lookup <filters:filters> [#count:flag] [#summary:flag]".to_owned(),
+            );
         }
     };
     let flags = parsed.flags;
@@ -655,7 +669,7 @@ fn apply_area(
                 ),
             );
             return Err(CommandResult::Usage(
-                "/co lookup|rollback|restore ... (radius at most the configured maximum)"
+                "/co lookup|rollback|restore <filters:filters> (radius at most the configured maximum)"
                     .to_owned(),
             ));
         }
@@ -726,7 +740,9 @@ fn change(
         Ok(parsed) => parsed,
         Err(error) => {
             reply(sink, &format!("Bad filter: {error}"));
-            return CommandResult::Usage("/co rollback|restore <filters> [#preview]".to_owned());
+            return CommandResult::Usage(
+                "/co rollback|restore <filters:filters> [#preview:flag]".to_owned(),
+            );
         }
     };
     let flags: Flags = parsed.flags;
@@ -1002,7 +1018,9 @@ fn undo(
         Ok(parsed) => (parsed.flags, parsed.filter),
         Err(error) => {
             reply(sink, &format!("Bad filter: {error}"));
-            return CommandResult::Usage("/co undo [u:<staff>] [#silent] [#verbose]".to_owned());
+            return CommandResult::Usage(
+                "/co undo [u:player] [#silent:flag] [#verbose:flag]".to_owned(),
+            );
         }
     };
     let explicit_user = filter
@@ -1088,14 +1106,14 @@ fn purge(
         }
     }
     if tokens.is_empty() {
-        reply(sink, "Usage: /co purge [<filters>] [#optimize]");
-        return CommandResult::Usage("/co purge [<filters>] [#optimize]".to_owned());
+        reply(sink, "Usage: /co purge [filters:filters] [#optimize:flag]");
+        return CommandResult::Usage("/co purge [filters:filters] [#optimize:flag]".to_owned());
     }
     let parsed = match parse_query(&tokens.join(" "), now) {
         Ok(parsed) => parsed,
         Err(error) => {
             reply(sink, &format!("Bad filter: {error}"));
-            return CommandResult::Usage("/co purge [<filters>] [#optimize]".to_owned());
+            return CommandResult::Usage("/co purge [filters:filters] [#optimize:flag]".to_owned());
         }
     };
     let flags = parsed.flags;
@@ -1104,17 +1122,17 @@ fn purge(
     if !filter.excluded_users.is_empty() || filter.users.len() > 1 {
         reply(
             sink,
-            "Purge accepts at most one `u:<user>` filter and no excluded users.",
+            "Purge accepts at most one `u:user` filter and no excluded users.",
         );
-        return CommandResult::Usage("/co purge [<filters>] [#optimize]".to_owned());
+        return CommandResult::Usage("/co purge [filters:filters] [#optimize:flag]".to_owned());
     }
     if filter.until.is_some() || filter.radius.is_some() {
         reply(
             sink,
-            "Purge supports r:#<world>, u:<user> and t:<duration> filters (no radius/window end).",
+            "Purge supports r:#world, u:user and t:duration filters (no radius/window end).",
         );
         return CommandResult::Usage(
-            "/co purge [t:<duration>] [u:<user>] [r:#<world>] [#optimize]".to_owned(),
+            "/co purge [t:duration] [u:player] [r:world] [#optimize:flag]".to_owned(),
         );
     }
     let world = if filter.global {
@@ -1195,8 +1213,8 @@ fn import_db(
         .join(" ");
     let path = raw.trim().trim_matches('"').trim_matches('\'');
     if path.is_empty() {
-        reply(sink, "Usage: /co import <path>");
-        return CommandResult::Usage("/co import <path>".to_owned());
+        reply(sink, "Usage: /co import <path:path>");
+        return CommandResult::Usage("/co import <path:path>".to_owned());
     }
     match service.import_java_db(Path::new(path)) {
         Ok(stats) => {
@@ -1426,17 +1444,26 @@ fn teleport(
             Ok(world) => (world, (*x, *y, *z)),
             Err(error) => {
                 reply(sink, &format!("Bad world: {error}"));
-                return CommandResult::Usage("/co tp [world] <x> <y> <z>".to_owned());
+                return CommandResult::Usage(
+                    "/co tp [world:world] <x:number> <y:number> <z:number>".to_owned(),
+                );
             }
         },
         _ => {
-            reply(sink, "Usage: /co tp [world] <x> <y> <z>");
-            return CommandResult::Usage("/co tp [world] <x> <y> <z>".to_owned());
+            reply(
+                sink,
+                "Usage: /co tp [world:world] <x:number> <y:number> <z:number>",
+            );
+            return CommandResult::Usage(
+                "/co tp [world:world] <x:number> <y:number> <z:number>".to_owned(),
+            );
         }
     };
     let (Ok(x), Ok(y), Ok(z)) = (coords.0.parse(), coords.1.parse(), coords.2.parse()) else {
         reply(sink, "Coordinates must be numbers.");
-        return CommandResult::Usage("/co tp [world] <x> <y> <z>".to_owned());
+        return CommandResult::Usage(
+            "/co tp [world:world] <x:number> <y:number> <z:number>".to_owned(),
+        );
     };
     let mut moved = false;
     server.with_player(player_id, &mut |player| {
